@@ -901,6 +901,20 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
                         entry.rtt_ms = Some(*millis);
                     }
                 }
+                // Console relay (partyline producer): `c` frames
+                // from leaves carry `origin text` — broadcast to
+                // the connected web console clients.
+                HubTandemEvent::Frame { from, frame } if frame.code == "c" => {
+                    let line = frame.args.join(" ");
+                    if !line.is_empty() {
+                        netview_state
+                            .console
+                            .lock()
+                            .await
+                            .broadcast(&format!("{from}: {line}"))
+                            .await;
+                    }
+                }
                 _ => {}
             }
             let relevant = match &event {

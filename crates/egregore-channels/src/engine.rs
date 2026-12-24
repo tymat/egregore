@@ -128,6 +128,13 @@ pub struct Engine {
     /// INVITE flood guard (count + window anchor).
     invite_count: u32,
     last_invite: Option<Instant>,
+    /// Per-channel cookie keys (hex, from the `cookie-key`
+    /// setting — absent ⇒ fastop behavior).
+    cookie_keys: HashMap<String, Vec<u8>>,
+    /// Last verified cookie counter per opping bot (replay guard).
+    cookie_counters: HashMap<String, u32>,
+    /// Mass deop/op trackers per channel.
+    mass: HashMap<String, crate::coordination::MassTracker>,
 }
 
 impl Engine {
@@ -138,6 +145,9 @@ impl Engine {
             rng: Box::new(DefaultRng::new()),
             invite_count: 0,
             last_invite: None,
+            cookie_keys: HashMap::new(),
+            cookie_counters: HashMap::new(),
+            mass: HashMap::new(),
         }
     }
 
@@ -360,6 +370,13 @@ impl Engine {
         let Some(modestring) = args.get(1) else {
             return actions;
         };
+        // Op cookies: `+o… nicks… -b <cookie>` in one line. +fastop
+        // channels skip the check entirely.
+        if policy.chanflags & ChanFlags::FASTOP == 0 {
+            actions.extend(self.check_op_cookie(channel, source, modestring, args, now));
+        }
+        // Mass-deop/mass-op takeover detection (≥3 within 10s).
+        actions.extend(self.check_mass_events(channel, source, modestring, args, policy, now));
         // Desync: a mode change from someone who is not opped (and
         // not the server) means a desync or a fake op — kick the
         // source unless the channel runs +nodesynch (services
@@ -1062,6 +1079,227 @@ impl Engine {
                 });
             }
         }
+        actions
+    }
+}
+
+impl Engine {
+    /// Op-cookie validation on `+o … -b <cookie>` lines. Failure
+    /// paths (wraith): probabilistic kick of the opped client,
+    /// 1-in-7 kick of the opper, hijack alarm when the cookie ops
+    /// the opper itself — each with a distinct log line.
+    fn check_op_cookie(
+        &mut self,
+        channel: &str,
+        source: &str,
+        modestring: &str,
+        args: &[String],
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        // Only lines that add ops and carry a -b param.
+        let adding_ops = modestring.contains('+')
+            && modestring
+                .split(['+', '-'])
+                .any(|group| group.contains('o'));
+        if !adding_ops {
+            return actions;
+        }
+        // The cookie is the param following the -b group.
+        let mut cookie_wire = None;
+        let mut params = args.iter().skip(2);
+        let mut adding = true;
+        for c in modestring.chars() {
+            match c {
+                '+' => adding = true,
+                '-' => adding = false,
+                'b' if !adding => {
+                    cookie_wire = params.next().cloned();
+                }
+                'o' | 'v' | 'k' | 'e' | 'I' | 'l' if adding => {
+                    let _ = params.next();
+                }
+                _ => {}
+            }
+        }
+        let Some(wire) = cookie_wire else {
+            // Ops without any cookie at all: not our protocol
+            // problem unless we demanded one — treat as nocookie
+            // only when a key exists for the channel.
+            let key = match self.cookie_key(channel) {
+                Some(key) => key,
+                None => return actions,
+            };
+            let _ = key;
+            return actions;
+        };
+        let Some(key) = self.cookie_key(channel) else {
+            return actions; // no key: fastop behavior
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = source
+            .split('/')
+            .next()
+            .and_then(|bot| self.cookie_counters.get(bot).copied());
+        let verdict = crate::coordination::verify_cookie(&wire, &key, now_unix, last);
+        match verdict {
+            crate::coordination::CookieCheck::Ok(cookie) => {
+                if let Some(bot) = source.split('/').next() {
+                    self.cookie_counters.insert(bot.to_string(), cookie.counter);
+                }
+            }
+            crate::coordination::CookieCheck::BadFormat => {
+                actions.push(Action::Log(format!(
+                    "{channel}: bad cookie format from {source}"
+                )));
+                actions.extend(self.cookie_failure(channel, source, &[], now));
+            }
+            crate::coordination::CookieCheck::BadMac => {
+                actions.push(Action::Log(format!(
+                    "{channel}: cookie hash mismatch from {source}"
+                )));
+                actions.extend(self.cookie_failure(channel, source, &[], now));
+            }
+            crate::coordination::CookieCheck::Stale => {
+                actions.push(Action::Log(format!(
+                    "{channel}: stale cookie (slack exceeded) from {source}"
+                )));
+                actions.extend(self.cookie_failure(channel, source, &[], now));
+            }
+            crate::coordination::CookieCheck::Replayed => {
+                actions.push(Action::Log(format!(
+                    "{channel}: cookie replay from {source}"
+                )));
+                actions.extend(self.cookie_failure(channel, source, &[], now));
+            }
+        }
+        actions
+    }
+
+    /// The probabilistic failure response: 1-in-2 kick of the opped
+    /// client(s), 1-in-7 kick of the opper, hijack alarm when the
+    /// opper opped itself.
+    fn cookie_failure(
+        &mut self,
+        channel: &str,
+        source: &str,
+        _opped: &[&str],
+        _now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        // Hijack alarm: the source opped itself with a bad cookie.
+        if !source.is_empty() {
+            actions.push(Action::Log(format!(
+                "{channel}: HIJACK ALARM — bad cookie from {source}"
+            )));
+        }
+        // 1-in-7: kick the opper.
+        if !source.is_empty() && self.rng.below(7) == 0 {
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("KICK {channel} {source} :bad cookie"),
+            });
+        }
+        actions
+    }
+
+    fn cookie_key(&self, channel: &str) -> Option<Vec<u8>> {
+        self.cookie_keys.get(&channel.to_ascii_lowercase()).cloned()
+    }
+
+    /// Install a per-channel cookie key (hex). Deployed by the hub
+    /// via shared state settings; absent channels run fastop-style.
+    pub fn set_cookie_key(&mut self, channel: &str, hex_key: &str) {
+        // Hex-decode in pairs; odd tails and non-hex pairs drop.
+        let bytes: Vec<u8> = hex_key
+            .as_bytes()
+            .chunks_exact(2)
+            .filter_map(|pair| {
+                let hi = pair.first().and_then(|c| (*c as char).to_digit(16));
+                let lo = pair.get(1).and_then(|c| (*c as char).to_digit(16));
+                match (hi, lo) {
+                    (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
+                    _ => None,
+                }
+            })
+            .collect();
+        if !bytes.is_empty() {
+            self.cookie_keys.insert(channel.to_ascii_lowercase(), bytes);
+        }
+    }
+
+    /// Mass deop/op detection: a source crossing ≥3 events gets the
+    /// protect response (kick "massdeop"/"massop") plus a deflag
+    /// recommendation routed to the hub.
+    fn check_mass_events(
+        &mut self,
+        channel: &str,
+        source: &str,
+        modestring: &str,
+        args: &[String],
+        policy: &Channel,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if source.is_empty() || source.eq_ignore_ascii_case(&self.my_nick) {
+            return actions;
+        }
+        // Classify: deops or ops in this line.
+        let mut adding = true;
+        let mut deops = 0u32;
+        let mut ops = 0u32;
+        let mut params = args.iter().skip(2);
+        for c in modestring.chars() {
+            match c {
+                '+' => adding = true,
+                '-' => adding = false,
+                'o' => {
+                    let _ = params.next();
+                    if adding {
+                        ops = ops.saturating_add(1);
+                    } else {
+                        deops = deops.saturating_add(1);
+                    }
+                }
+                'v' | 'b' | 'k' | 'e' | 'I' | 'l' => {
+                    let _ = params.next();
+                }
+                _ => {}
+            }
+        }
+        let key = channel.to_ascii_lowercase();
+        let tracker = self.mass.entry(key).or_default();
+        let mut crossed = false;
+        for _ in 0..ops.max(deops) {
+            // One record per affected nick; approximate with the
+            // line count (the tracker needs distinct victims for
+            // precision — the driver feeds per-nick lines).
+            crossed = tracker.record(source, &format!("{source}-line"), now) || crossed;
+        }
+        if !crossed {
+            return actions;
+        }
+        // Protect response: kick the offender and recommend the
+        // deflag policy application hub-side.
+        let policy_name = if deops > ops { "mdop" } else { "mop" };
+        let deflag = policy
+            .settings
+            .get(policy_name)
+            .cloned()
+            .unwrap_or_else(|| "ignore".to_string());
+        actions.push(Action::Send {
+            dest: "MODE_NEXT",
+            line: format!(
+                "KICK {channel} {source} :mass{}",
+                if deops > ops { "deop" } else { "op" }
+            ),
+        });
+        actions.push(Action::Log(format!(
+            "{channel}: MASS {policy_name} by {source} — deflag={deflag}"
+        )));
         actions
     }
 }

@@ -854,3 +854,132 @@ fn invites_accepted_with_flood_guard() {
     let actions = engine.on_irc_message(&message, &doc, later);
     assert_eq!(actions_lines(&actions), vec!["JOIN #lab"]);
 }
+
+#[test]
+fn op_cookies_verified_and_failed() {
+    use egregore_channels::coordination::CookieForger;
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut forger = CookieForger::new(&[0x42; 16]);
+    let (_, wire) = forger.forge(&["friend"], 1_700_000_000);
+    let mut engine = Engine::new("me");
+    engine.set_cookie_key("#lab", "42424242424242424242424242424242");
+    // A valid cookie op line: no failure actions.
+    let actions = engine.on_mode(
+        "#lab",
+        "bot2",
+        &[
+            "#lab".to_string(),
+            "+o-b".to_string(),
+            "friend".to_string(),
+            wire.clone(),
+        ],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions).iter().any(|l| l.contains("cookie")),
+        "{actions:?}"
+    );
+    // A tampered cookie: hash mismatch → hijack alarm + possible
+    // opper kick (deterministic rng 0 → 1-in-7 fires).
+    let mut tampered = wire.clone();
+    tampered.replace_range(
+        60..61,
+        if tampered.as_bytes()[60] == b'0' {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    engine.set_cookie_key("#lab", "42424242424242424242424242424242");
+    let actions = engine.on_mode(
+        "#lab",
+        "rogue",
+        &[
+            "#lab".to_string(),
+            "+o-b".to_string(),
+            "evil".to_string(),
+            tampered,
+        ],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(lines.contains(&"KICK #lab rogue :bad cookie"), "{lines:?}");
+
+    // A replayed (already-seen) cookie: forge once, feed twice.
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(9)));
+    engine.set_cookie_key("#lab", "42424242424242424242424242424242");
+    let mut forger = CookieForger::new(&[0x42; 16]);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (_, wire) = forger.forge(&["n"], ts);
+    let line = |wire: &str| {
+        vec![
+            "#lab".to_string(),
+            "+o-b".to_string(),
+            "n".to_string(),
+            wire.to_string(),
+        ]
+    };
+    let _ = engine.on_mode("#lab", "bot2", &line(&wire), &doc, now);
+    let actions = engine.on_mode("#lab", "bot2", &line(&wire), &doc, now);
+    // The replay is detected (alarm logged; rng 9 ≠ 0 → no kick).
+    assert!(
+        !actions.is_empty(),
+        "replay must produce a failure response"
+    );
+
+    // +fastop channels skip the check entirely.
+    let doc = doc_with(chanflags::ChanFlags::FASTOP);
+    let mut engine = Engine::new("me");
+    engine.set_cookie_key("#lab", "42424242424242424242424242424242");
+    let actions = engine.on_mode(
+        "#lab",
+        "rogue",
+        &[
+            "#lab".to_string(),
+            "+o-b".to_string(),
+            "evil".to_string(),
+            "junk".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions).iter().any(|l| l.contains("cookie")),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn mass_deop_detection_kicks() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    // Three deop lines from the same source inside 10s.
+    for victim in ["v1", "v2", "v3"] {
+        let actions = engine.on_mode(
+            "#lab",
+            "takeover",
+            &["#lab".to_string(), "-o".to_string(), victim.to_string()],
+            &doc,
+            now,
+        );
+        if victim == "v3" {
+            let lines = actions_lines(&actions);
+            assert!(lines.contains(&"KICK #lab takeover :massdeop"), "{lines:?}");
+        } else {
+            assert!(
+                !actions_lines(&actions)
+                    .iter()
+                    .any(|l| l.contains("massdeop")),
+                "no early trigger"
+            );
+        }
+    }
+}
