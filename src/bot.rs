@@ -1886,6 +1886,9 @@ async fn replication_engine(
                     }
                     server::SUBSYSTEM_UPDATE => {
                         if let Some(nick) = nick_from_user(&link.user) {
+                            eprintln!(
+                                "egregore: update channel registered for `{nick}`"
+                            );
                             engine
                                 .update_writers
                                 .insert(nick.to_string(), link.writer);

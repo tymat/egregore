@@ -92,6 +92,16 @@ enum Command {
     },
     /// Restore the retained previous binary (fleet updates §14).
     Rollback,
+    /// Release tooling (fleet updates §14): sign an artifact with an
+    /// Ed25519 seed and print the detached signature plus the
+    /// verifying key to pin in hub/leaf configs.
+    SignArtifact {
+        /// 32-byte signing seed (64 hex chars).
+        #[arg(long = "seed", value_name = "HEX")]
+        seed: String,
+        /// The artifact file to sign.
+        file: PathBuf,
+    },
     /// Run on the hub: decrypt the state file to JSON (requires the
     /// master secret; prompted for if not in the environment).
     ExportState {
@@ -164,6 +174,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Rollback) => {
             return cmd_rollback();
+        }
+        Some(Command::SignArtifact { seed, file }) => {
+            return cmd_sign_artifact(&seed, &file);
         }
         Some(Command::ExportState { out }) => {
             let config_path = cli.config.clone().ok_or_else(|| {
@@ -347,6 +360,40 @@ fn cmd_enroll(
          validate it"
     );
     Ok(())
+}
+
+/// `egregore sign-artifact --seed <hex> <file>`: print the detached
+/// Ed25519 signature (the `<file>.sig` content) and the verifying
+/// key hex to pin as `release_key`.
+fn cmd_sign_artifact(seed: &str, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = hex_decode(seed)
+        .ok_or_else(|| "seed must be 64 hex chars (32 bytes)".to_string())?;
+    let bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "seed must be exactly 32 bytes (64 hex chars)".to_string())?;
+    let artifact = std::fs::read(file)
+        .map_err(|err| format!("cannot read `{}`: {err}", file.display()))?;
+    let signer = egregore_updates::artifact::ReleaseSigner::from_bytes(&bytes);
+    println!("{}", signer.sign(&artifact));
+    eprintln!(
+        "release_key (pin in hub + leaf configs): {}",
+        signer.verifying_hex()
+    );
+    Ok(())
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let (pairs, _rest) = text.as_bytes().as_chunks::<2>();
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let h = (hi as char).to_digit(16)?;
+        let l = (lo as char).to_digit(16)?;
+        out.push(u8::try_from((h << 4) | l).unwrap_or(0));
+    }
+    Some(out)
 }
 
 /// `egregore rollback`: restore the retained previous binary

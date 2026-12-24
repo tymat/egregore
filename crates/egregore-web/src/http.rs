@@ -119,7 +119,13 @@ pub fn router(state: SharedWeb) -> Router {
         .route("/api/v1/audit", get(crate::mgmt::audit_list))
         .route("/api/v1/bots", get(crate::mgmt::bots_view))
         .route("/api/v1/fleet", post(crate::mgmt::fleet_command))
-        .route("/api/v1/fleet/deploy", post(crate::mgmt::fleet_deploy))
+        // Deploy uploads carry whole release binaries (base64):
+        // bounded at 256 MiB on this route only.
+        .route(
+            "/api/v1/fleet/deploy",
+            post(crate::mgmt::fleet_deploy)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .route("/api/v1/fleet/rollback", post(crate::mgmt::fleet_rollback))
         .route("/api/v1/fleet/versions", get(crate::mgmt::fleet_versions))
         .route("/api/v1/enroll", post(crate::mgmt::enroll_wizard))

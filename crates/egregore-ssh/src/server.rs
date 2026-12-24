@@ -349,10 +349,10 @@ impl Handler for ConnHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let user = self.user.clone().unwrap_or_default();
-        // Tandem and sync are consumed by hub-side actors: hand the
-        // channel over before confirming, so the consumer has the
-        // link by the time the leaf sees the success.
-        if name == SUBSYSTEM_TANDEM || name == SUBSYSTEM_SYNC {
+        // Tandem, sync, and update are consumed by hub-side actors:
+        // hand the channel over before confirming, so the consumer
+        // has the link by the time the leaf sees the success.
+        if name == SUBSYSTEM_TANDEM || name == SUBSYSTEM_SYNC || name == SUBSYSTEM_UPDATE {
             let (feed_tx, feed_rx) = mpsc::channel::<Vec<u8>>(64);
             let writer = std::sync::Arc::new(ChannelWriter::new(session.handle(), channel));
             let link = SubsystemLink {
