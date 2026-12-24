@@ -1421,12 +1421,15 @@ pub async fn enroll_wizard(
 /// Connected console clients (broadcast hub).
 pub struct ConsoleHub {
     clients: Vec<mpsc::Sender<String>>,
+    /// Last console activity (dcc-autoaway idle anchor).
+    last_activity: Option<std::time::Instant>,
 }
 
 impl ConsoleHub {
     pub fn new() -> Self {
         Self {
             clients: Vec::new(),
+            last_activity: None,
         }
     }
 
@@ -1434,6 +1437,23 @@ impl ConsoleHub {
         let (tx, rx) = mpsc::channel(64);
         self.clients.push(tx);
         rx
+    }
+
+    /// Record console activity (a client spoke).
+    pub fn touch(&mut self) {
+        self.last_activity = Some(std::time::Instant::now());
+    }
+
+    /// Seconds since the last console activity (0 when never used).
+    pub fn idle_secs(&self, now: std::time::Instant) -> u64 {
+        self.last_activity
+            .map(|at| now.saturating_duration_since(at).as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Whether any console client is attached.
+    pub fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
     }
 
     /// Broadcast a line; disconnected clients are dropped.
@@ -1495,7 +1515,9 @@ async fn console_session(
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let line = format!("{handle}: {text}");
-                        hub.lock().await.broadcast(&line).await;
+                        let mut locked = hub.lock().await;
+                        locked.touch();
+                        locked.broadcast(&line).await;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {}

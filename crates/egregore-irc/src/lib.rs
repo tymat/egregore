@@ -19,6 +19,7 @@
 
 pub mod client;
 pub mod conn;
+pub mod ctcp;
 pub mod features;
 pub mod line;
 pub mod nick;

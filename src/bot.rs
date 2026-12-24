@@ -119,6 +119,10 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         let mut events = irc.take_events();
         let replica = Arc::clone(&replica);
         let mut engine = egregore_channels::engine::Engine::new(&nick);
+        // Cloaking persona (add-ctcp-cloaking): adopted at start; a
+        // `cloak-script` botset pin re-adopts on the tick once the
+        // sync has landed.
+        let mut cloak = egregore_irc::ctcp::Cloak::adopt(None, egregore_irc::ctcp::CloakRng::new());
         let to_hub = to_hub_tx.clone();
         let handle = irc_handle.clone();
         async move {
@@ -188,11 +192,48 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                         ));
                                     }
                                 }
+                                // Direct CTCPs to our nick: the cloak
+                                // answers in the persona's voice
+                                // (flood-bounded, dronemon-prioritized).
+                                if message.command == "PRIVMSG" {
+                                    let target =
+                                        message.params.first().cloned().unwrap_or_default();
+                                    let body = message.trailing().unwrap_or_default();
+                                    let sender_nick = match &message.prefix {
+                                        Some(egregore_irc::line::Prefix::Client { nick: n, .. }) => {
+                                            n.clone()
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    if target.eq_ignore_ascii_case(&nick)
+                                        && body.starts_with('\u{1}')
+                                        && !sender_nick.is_empty()
+                                    {
+                                        if let Some((queue, line)) = cloak.as_mut().and_then(|cloak| {
+                                            cloak.reply(&sender_nick, body, std::time::Instant::now())
+                                        }) {
+                                            let dest = match queue {
+                                                egregore_irc::ctcp::ReplyQueue::Server => {
+                                                    egregore_irc::scheduler::Dest::SERVER
+                                                }
+                                                egregore_irc::ctcp::ReplyQueue::Help => {
+                                                    egregore_irc::scheduler::Dest::HELP
+                                                }
+                                            };
+                                            eprintln!(
+                                                "egregore: irc `{nick}` ctcp → {line}"
+                                            );
+                                            handle.send(egregore_irc::client::Command::Send(
+                                                dest, line,
+                                            ));
+                                        }
+                                    }
+                                }
                                 let doc = replica.load_full();
                                 let actions =
                                     engine.on_irc_message(message, &doc, std::time::Instant::now());
                                 for action in actions {
-                                    apply_action(&nick, action, &handle, &to_hub).await;
+                                    apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
                                 }
                             }
                             // WHOX inventory feeds the engine's member
@@ -218,10 +259,10 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                         std::time::Instant::now(),
                                     );
                                     for action in actions {
-                                        apply_action(&nick, action, &handle, &to_hub).await;
+                                        apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
                                     }
                                 } else if frame.code == "rc" {
-                                    execute_rc(&nick, &frame, &handle, &to_hub, &engine).await;
+                                    execute_rc(&nick, &frame, &handle, &to_hub, &engine, cloak.as_mut()).await;
                                 } else if frame.code == "aw" {
                                     eprintln!(
                                         "egregore: irc `{nick}` NET ALARM: {}",
@@ -251,7 +292,49 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                         }
                         let actions = engine.sweep(&doc, std::time::Instant::now());
                         for action in actions {
-                            apply_action(&nick, action, &handle, &to_hub).await;
+                            apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
+                        }
+                        // Cloak housekeeping on the tick: the
+                        // `cloak-script` botset pin re-adopts the
+                        // persona once, and the minutely away cycle
+                        // runs when enabled.
+                        if let Some(pin) = doc
+                            .botset
+                            .get(&nick)
+                            .and_then(|set| set.get("cloak-script"))
+                            .and_then(|v| v.parse::<u32>().ok())
+                        {
+                            if cloak.as_ref().map(|c| c.persona_id()) != Some(pin) {
+                                if let Some(adopted) = egregore_irc::ctcp::Cloak::adopt(
+                                    Some(pin),
+                                    egregore_irc::ctcp::CloakRng::new(),
+                                ) {
+                                    eprintln!(
+                                        "egregore: irc `{nick}` cloak: persona {} pinned",
+                                        adopted.persona_name()
+                                    );
+                                    cloak = Some(adopted);
+                                }
+                            }
+                        }
+                        let autoaway_on = doc
+                            .botset
+                            .get(&nick)
+                            .and_then(|set| set.get("irc-autoaway"))
+                            .map(|v| v != "0")
+                            .unwrap_or(true);
+                        if autoaway_on {
+                            if let Some(cloak_mut) = cloak.as_mut() {
+                                if let Some(line) =
+                                    cloak_mut.away_tick(std::time::Instant::now())
+                                {
+                                    eprintln!("egregore: irc `{nick}` cloak: {line}");
+                                    handle.send(egregore_irc::client::Command::Send(
+                                        egregore_irc::scheduler::Dest::HELP,
+                                        line,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -458,6 +541,8 @@ enum RcCommand {
     Who(String),
     Status,
     Say(String),
+    Away(String),
+    Back,
     Unknown(String),
 }
 
@@ -481,6 +566,8 @@ fn parse_rc(text: &str) -> RcCommand {
             None => RcCommand::Unknown("who needs a channel".to_string()),
         },
         "status" => RcCommand::Status,
+        "away" => RcCommand::Away(rest.join(" ")),
+        "back" => RcCommand::Back,
         "say" => RcCommand::Say(rest.join(" ")),
         other if !other.is_empty() => RcCommand::Unknown(other.to_string()),
         _ => RcCommand::Unknown(String::new()),
@@ -494,9 +581,16 @@ async fn apply_action(
     action: egregore_channels::engine::Action,
     irc_handle: &egregore_irc::client::ClientHandle,
     to_hub: &tokio::sync::mpsc::Sender<Frame>,
+    cloak: Option<&egregore_irc::ctcp::Cloak>,
 ) {
     match action {
         egregore_channels::engine::Action::Send { dest, line } => {
+            // Persona prefixes dress enforcement kicks
+            // (kickprefix/bankickprefix parity).
+            let line = match cloak {
+                Some(cloak) => cloak.dress_kick(&line),
+                None => line,
+            };
             eprintln!("egregore: irc `{nick}` engine[{dest}]: {line}");
             irc_handle.send(egregore_irc::client::Command::Send(
                 map_engine_dest(dest),
@@ -524,6 +618,7 @@ async fn execute_rc(
     irc_handle: &egregore_irc::client::ClientHandle,
     to_hub: &tokio::sync::mpsc::Sender<Frame>,
     engine: &egregore_channels::engine::Engine,
+    cloak: Option<&mut egregore_irc::ctcp::Cloak>,
 ) {
     let origin = frame.arg(0).unwrap_or("hub").to_string();
     let target = frame.arg(1).unwrap_or_default();
@@ -578,6 +673,38 @@ async fn execute_rc(
         }
         RcCommand::Say(_) => {
             let _ = to_hub.send(reply(format!("{nick}: say needs text"))).await;
+        }
+        RcCommand::Away(message) => {
+            // Console-idle auto-away (dcc-autoaway bridge): away in
+            // the persona's voice.
+            let line = match cloak {
+                Some(cloak) => {
+                    if message.is_empty() {
+                        cloak.set_console_away()
+                    } else {
+                        format!("AWAY :{message}")
+                    }
+                }
+                None => format!("AWAY :{message}"),
+            };
+            eprintln!("egregore: irc `{nick}` rc away (from {origin})");
+            irc_handle.send(egregore_irc::client::Command::Send(
+                egregore_irc::scheduler::Dest::HELP,
+                line.clone(),
+            ));
+            let _ = to_hub.send(reply(format!("{nick}: away set"))).await;
+        }
+        RcCommand::Back => {
+            let line = match cloak {
+                Some(cloak) => cloak.clear_console_away(),
+                None => "AWAY :".to_string(),
+            };
+            eprintln!("egregore: irc `{nick}` rc back (from {origin})");
+            irc_handle.send(egregore_irc::client::Command::Send(
+                egregore_irc::scheduler::Dest::HELP,
+                line,
+            ));
+            let _ = to_hub.send(reply(format!("{nick}: back"))).await;
         }
         RcCommand::Unknown(what) => {
             let _ = to_hub
@@ -1326,6 +1453,75 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    // Console-idle auto-away (dcc-autoaway, default 1800s): when the
+    // web console goes idle (or empties), the fleet's bots go away in
+    // their persona voice via rc; activity brings them back.
+    let away_state = Arc::clone(&web_state);
+    let away_sender = sender.clone();
+    let console_away = tokio::spawn(async move {
+        let mut away_sent = false;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let threshold = away_state
+                .actor
+                .snapshot()
+                .settings
+                .get("dcc-autoaway")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1800);
+            if threshold == 0 {
+                continue;
+            }
+            let (idle, linked) = {
+                let console = away_state.console.lock().await;
+                let idle = console.idle_secs(std::time::Instant::now());
+                let linked: Vec<String> = away_state.netview.lock().await.keys().cloned().collect();
+                (idle, linked)
+            };
+            let console_active =
+                away_state.console.lock().await.has_clients() && idle < threshold.saturating_mul(3);
+            if !away_sent && !linked.is_empty() && idle >= threshold {
+                for bot in &linked {
+                    let _ = away_sender
+                        .send_to(
+                            bot,
+                            Frame::from_args(
+                                "rc",
+                                vec![
+                                    "web:console@hub".to_string(),
+                                    format!("cmd@{bot}"),
+                                    "away".to_string(),
+                                ],
+                            ),
+                        )
+                        .await;
+                }
+                away_sent = true;
+                eprintln!("egregore: console idle {idle}s — fleet auto-away");
+            } else if away_sent && console_active {
+                for bot in &linked {
+                    let _ = away_sender
+                        .send_to(
+                            bot,
+                            Frame::from_args(
+                                "rc",
+                                vec![
+                                    "web:console@hub".to_string(),
+                                    format!("cmd@{bot}"),
+                                    "back".to_string(),
+                                ],
+                            ),
+                        )
+                        .await;
+                }
+                away_sent = false;
+                eprintln!("egregore: console active — fleet back");
+            }
+        }
+    });
+
     // SSH event logger.
     let ssh_events = tokio::spawn(async move {
         while let Some(event) = events_rx.recv().await {
@@ -1418,6 +1614,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     forwarder.abort();
     ssh_events.abort();
     sweeper.abort();
+    console_away.abort();
     if let Some(web) = web {
         web.abort();
     }
@@ -1934,6 +2131,12 @@ mod coordination_bridge_tests {
         assert_eq!(parse_rc("rn"), R::Release(String::new()));
         assert_eq!(parse_rc("who #lab"), R::Who("#lab".into()));
         assert_eq!(parse_rc("status"), R::Status);
+        assert_eq!(parse_rc("away"), R::Away(String::new()));
+        assert_eq!(
+            parse_rc("away gone fishing"),
+            R::Away("gone fishing".into())
+        );
+        assert_eq!(parse_rc("back"), R::Back);
         assert_eq!(parse_rc("say hello net"), R::Say("hello net".into()));
         assert_eq!(parse_rc("bogus x"), R::Unknown("bogus".into()));
     }

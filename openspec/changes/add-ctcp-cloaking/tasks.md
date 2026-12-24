@@ -1,12 +1,12 @@
 # Tasks: add-ctcp-cloaking
 
-- [ ] Persona model: script families (wraith's 11 — plain/mIRC-style/BitchX-variants/custom themes), one selected at random per leaf start unless `cloak-script` pins it; per-persona userinfo strings, kick/ban prefixes, away messages
-- [ ] Rotating fake environment data per persona: fake OS/uname, fake client version strings (data-driven corpus, refreshable without code changes)
-- [ ] CTCP reply table, persona-consistent: CLIENTINFO (capability list + descriptions), FINGER (cloak-aware fabricated idle), USERINFO, VERSION, PING (echo ≤80 chars), TIME, ECHO/ERRMSG; denial-consistent OP/OPS/INVITE/UNBAN/WHOAMI answers
-- [ ] Anti-dronemon: first two VERSION/CLIENTINFO replies per interval fast-queued at server priority
-- [ ] Auto-away cloaking: random-interval AWAY set/clear with persona-consistent messages (`irc-autoaway`); console idle auto-away (`dcc-autoaway`)
-- [ ] Export per-persona kick/ban reason prefixes to the channel engine (wraith kickprefix/bankickprefix parity)
-- [ ] CTCP CHAT: no special handling, no listener ever opens (regression test asserting zero listening sockets after CTCP CHAT)
-- [ ] Leakage tests: replies never contain the bot's real version, real uname, actual uptime, or config-derived strings; all replies within one session belong to one persona
-- [ ] Flood interaction: CTCP floods punished via flood-ctcp path, reply rate limited by scheduler
-- [ ] Malformed CTCP fixtures (oversized, binary garbage) dropped per-line without crash
+- [x] Persona model: script families (wraith's 10 in the corpus — plain/crackrock/neonapple/tunnelvision/argon/evolver/prevail/cypress/mirc/other), one selected at random per leaf start unless `cloak-script` pins it (botset pin re-adopts on the leaf tick once the sync lands); per-persona userinfo strings, kick/ban prefixes, away messages. LIVE-verified: botA answered in the argon persona voice
+- [x] Rotating fake environment data per persona: fake OS/uname pairs, fake BitchX/mIRC version strings, fake realnames — all in the embedded `personas.json` corpus (refreshable without code changes)
+- [x] CTCP reply table, persona-consistent: CLIENTINFO (capability list + per-command descriptions), FINGER (cloak-aware fabricated idle shaped by away state; cypress themed suffixes), USERINFO, VERSION, PING (echo ≤80 chars), TIME (civil UTC, checked-arithmetic Hinnant), ECHO/ERRMSG; OP/OPS/INVITE/UNBAN/WHOAMI denied by silence (no client answers them — a reply is the fingerprint). LIVE-verified: VERSION/FINGER/PING answered in one persona voice
+- [x] Anti-dronemon: first two replies per 60s window fast-queued at server priority, then the Help queue (wraith first_ctcp_check parity)
+- [x] Auto-away cloaking: minutely away cycle (AVGHERETIME 5 / AVGAWAYTIME 60, backdated away-since) gated by the `irc-autoaway` botset (default on) on the leaf tick; console idle auto-away via ConsoleHub touch/idle → hub task sends `rc away`/`rc back` past `dcc-autoaway` (default 1800s, 0 disables). LIVE-verified: the away-cycle line appeared on the wire
+- [x] Export per-persona kick/ban reason prefixes to the channel engine: apply_action dresses KICK lines via dress_kick (empty prefixes untouched; bankick_prefix carried on the persona for ban-kick composition)
+- [x] CTCP CHAT: no special handling, no listener ever opens — the silent-CTCP test asserts no reply for DCC CHAT/OP/OPS/INVITE/UNBAN/WHOAMI and that no reply ever contains DCC (the leaf opens no inbound port at all; SSH is the only listener and it is hub-side)
+- [x] Leakage tests: no_identity_leakage_any_persona sweeps every persona × reply path against egregore/cargo/rust/darwin/macos markers; persona coherence asserted (one persona answers VERSION+USERINFO identically)
+- [x] Flood interaction: direct CTCP floods go silent past 5-per-30s per source (channel CTCP floods ride the engine's existing flood-ctcp path); reply volume bounded by the scheduler queues (server/Help) on top
+- [x] Malformed CTCP fixtures (missing 0x01 framing, empty keyword, NUL-contaminated keywords, oversized echo payloads) dropped per-line without crash

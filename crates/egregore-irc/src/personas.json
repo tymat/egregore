@@ -1,0 +1,143 @@
+{
+  "environment": {
+    "os": [
+      ["Linux", "2.4.29-grsec"],
+      ["Linux", "2.6.11.4-ck2"],
+      ["FreeBSD", "4.10-RELEASE"],
+      ["FreeBSD", "5.3-RELEASE-p5"],
+      ["OpenBSD", "3.6"],
+      ["SunOS", "5.9"],
+      ["OSF1", "V5.1"]
+    ],
+    "bxver": ["1.1-final", "1.0c19", "1.0c18", "75p3", "1.1d2"],
+    "mircver": ["6.03", "6.16", "6.17", "6.2", "5.91"],
+    "realnames": [
+      "just looking around",
+      "http://is.gd/placeholder",
+      "sleeping",
+      "gone fishing",
+      "read the topic"
+    ]
+  },
+  "personas": [
+    {
+      "id": 1,
+      "name": "plain",
+      "version": "\u0002BitchX-{bxver}\u0002 by panasync - {os} {osver} : \u0002Keep it to yourself!\u0002",
+      "userinfo": "",
+      "finger_suffix": [],
+      "autoaway": "Auto-Away after 10 mins",
+      "away_line": "is away: ({autoaway}) [\u0002BX\u0002-MsgLog Off]",
+      "kick_prefix": "",
+      "bankick_prefix": ""
+    },
+    {
+      "id": 2,
+      "name": "crackrock",
+      "version": "BitchX-{bxver}\u0002/\u0002{os} {osver}:(\u0002c\u0002)\u001frackrock\u001f/\u0002b\u0002X \u001f[\u001f3.0.19\u001f]\u001f :\u0002 Keep it to yourself!\u0002",
+      "userinfo": "crack addict, help me.",
+      "finger_suffix": [],
+      "autoaway": "automatically dead",
+      "away_line": "{autoaway}\u0002\u001f[\u0002{awaytime}\u0002]\u001f\u0002",
+      "kick_prefix": "\u0002c\u0002/\u001fk\u001f: ",
+      "bankick_prefix": "\u0002c\u0002/\u001fkb\u001f: "
+    },
+    {
+      "id": 3,
+      "name": "neonapple",
+      "version": "bitchx-{bxver}\u001f(\u001f{os} {osver}\u001f)\u001f:\u001f \u0002n\u0002eon\u001fa\u001fppl\u0002e\u0002\u001f/\u001f\u0002v\u00020\u001f.\u001f14i : \u0002d\u0002ont you wish you had it\u001f?\u001f",
+      "userinfo": "neon apple",
+      "finger_suffix": [],
+      "autoaway": "automatically away after 10 mins \u001f(\u001f\u0002n\u0002/a)\u001f",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "\u001f[na\u0002(\u001fk\u001f)\u0002]\u001f ",
+      "bankick_prefix": ""
+    },
+    {
+      "id": 4,
+      "name": "tunnelvision",
+      "version": "\u0002b\u0002itchx-\u001f{bxver}\u001f :tunnel\u0002vision\u0002/\u001f1.2\u001f",
+      "userinfo": "",
+      "finger_suffix": [],
+      "autoaway": "auto-gone",
+      "away_line": "{autoaway} \u001f(\u001f{awaytime}\u001f)\u001f",
+      "kick_prefix": "",
+      "bankick_prefix": ""
+    },
+    {
+      "id": 5,
+      "name": "argon",
+      "version": ".\u001f.\u001f(\u001fargon\u0002/\u00021g\u001f)\u001f \u0002:\u0002bitchx-{bxver}",
+      "userinfo": "",
+      "finger_suffix": [],
+      "autoaway": "\u001f(\u001far\u001f)\u001f auto-away \u001f(\u001f10m\u001f)\u001f",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "\u001f(\u001far\u001f)\u001f ",
+      "bankick_prefix": "\u001f(\u001far\u001f)\u001f "
+    },
+    {
+      "id": 6,
+      "name": "evolver",
+      "version": "\u001fevolver\u001f(\u000202x9\u0002)\u001f: bitchx\u001f(\u0002{bxver}\u0002)\u001f \u001f*\u001f {os}\u0002/\u0002{osver} : eye yam pheerable now!",
+      "userinfo": "",
+      "finger_suffix": [],
+      "autoaway": "[\u001f\u0002i\u0002dle for \u001f[\u001f10 minutes\u001f]]",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "\u001fev\u0002!\u0002k\u001f ",
+      "bankick_prefix": "\u001fev\u0002!\u0002bk\u001f "
+    },
+    {
+      "id": 7,
+      "name": "prevail",
+      "version": "{os}\u001f!\u001f{osver} bitchx-{bxver} \u0002-\u0002 prevail\u001f[\u001f0123\u001f]\u001f :down with people",
+      "userinfo": "{realname}",
+      "finger_suffix": [],
+      "autoaway": "idle 10 minutes \u001f-\u001f gone\u001f!\u001f",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "\u001f[\u001fpv\u001f!\u0002k\u0002]\u001f ",
+      "bankick_prefix": "\u001f[\u001fpv\u001f!\u0002bk\u0002]\u001f "
+    },
+    {
+      "id": 8,
+      "name": "cypress",
+      "version": "cypress \u001f.\u001f.\u0002b\u0002x\u0002/\u0002{bxver} \u001f.\u001f.bitchx-{os}",
+      "userinfo": "",
+      "finger_suffix": [
+        " :should of put the glock down.",
+        " :hot damn, I didn't want to kill a man.",
+        " :check me and I'll check ya back.",
+        " :put the blunt down just for a minute.",
+        " :tried to jack me, my homie got shot.",
+        " :insane in the membrane",
+        " :slow hits from the bong",
+        " :k\u0002-\u0002leet"
+      ],
+      "autoaway": "not here",
+      "away_line": "is gone\u001f.\u001f. {autoaway} \u001f.\u001f.\u001f[\u001f\u0002c\u0002yp\u001f(\u001fl\u0002/\u0002off\u0002.\u0002p\u0002/off)]",
+      "kick_prefix": "\u001f(\u001fcy\u001f)\u001f ",
+      "bankick_prefix": "\u001f(\u001fcy\u001f)\u001f "
+    },
+    {
+      "id": 9,
+      "name": "mirc",
+      "version": "mIRC v{mircver} Khaled Mardam-Bey",
+      "userinfo": "{realname}",
+      "finger_suffix": [],
+      "autoaway": "auto-away after 10 minutes",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "",
+      "bankick_prefix": ""
+    },
+    {
+      "id": 10,
+      "name": "other",
+      "version": "ircII 2.8.2-EPIC4-1.1.8 (Linux 2.4.29) - IO, SO, and XE are the best things since bread.",
+      "userinfo": "{realname}",
+      "finger_suffix": [],
+      "autoaway": "auto-away after 10 minutes",
+      "away_line": "is away: ({autoaway})",
+      "kick_prefix": "",
+      "bankick_prefix": ""
+    }
+  ]
+}
