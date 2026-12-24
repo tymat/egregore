@@ -104,6 +104,18 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         .as_deref()
         .and_then(egregore_updates::artifact::ReleaseKey::from_hex);
 
+    let obs = Arc::new(LeafObs::default());
+
+    // Leaf-side traffic accounting for the IRC plane (the hub counts
+    // botnet/console/transfer itself; IRC bytes only exist here). The
+    // 60s lo snapshot forwards today/lifetime to the hub registry.
+    let irc_traffic = Arc::new(egregore_observability::traffic::TrafficAccountant::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let transport = tokio::spawn(leaf_transport_loop(
         hubs,
@@ -114,6 +126,7 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         shutdown_rx,
         bridge,
         release_key,
+        Arc::clone(&obs),
     ));
 
     // IRC runtime (add-irc-client): the bot's server pool (per-bot
@@ -125,6 +138,26 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
     let mut irc_config = egregore_irc::client::ClientConfig::new(nick, pool);
     if let Some(ircname) = bot.ircname.clone() {
         irc_config.realname = ircname;
+    }
+    {
+        let traffic = Arc::clone(&irc_traffic);
+        irc_config.byte_hook = Some(Arc::new(move |bytes, is_tx| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dir = if is_tx {
+                egregore_observability::traffic::Dir::Tx
+            } else {
+                egregore_observability::traffic::Dir::Rx
+            };
+            traffic.record(
+                egregore_observability::traffic::TrafficClass::Irc,
+                dir,
+                bytes,
+                now,
+            );
+        }));
     }
     let mut irc = egregore_irc::client::IrcClient::spawn(irc_config);
     let irc_handle = irc.handle();
@@ -139,6 +172,9 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         let mut cloak = egregore_irc::ctcp::Cloak::adopt(None, egregore_irc::ctcp::CloakRng::new());
         let to_hub = to_hub_tx.clone();
         let handle = irc_handle.clone();
+        let obs = Arc::clone(&obs);
+        let irc_traffic = Arc::clone(&irc_traffic);
+        let mut metric_tick: u32 = 0;
         async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.tick().await; // the first tick fires immediately
@@ -237,6 +273,8 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                             eprintln!(
                                                 "egregore: irc `{nick}` ctcp → {line}"
                                             );
+                                            obs.ctcp_replies
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                             handle.send(egregore_irc::client::Command::Send(
                                                 dest, line,
                                             ));
@@ -247,6 +285,7 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                 let actions =
                                     engine.on_irc_message(message, &doc, std::time::Instant::now());
                                 for action in actions {
+                                    count_leaf_stats(&obs, &action);
                                     apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
                                 }
                             }
@@ -296,6 +335,70 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                         }
                     }
                     _ = tick.tick() => {
+                        metric_tick = metric_tick.wrapping_add(1);
+                        if metric_tick % 6 == 0 {
+                            // Leaf metric snapshot over lo (60s
+                            // cadence): the hub registry exposes it
+                            // on /metrics.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let ts =
+                                egregore_observability::lo::normalize(
+                                    now,
+                                    obs.current_offset(),
+                                );
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let mut series: Vec<(&str, String, u64)> = vec![
+                                ("leaf_kicks_total", format!("bot={nick}"), obs.kicks.load(Relaxed)),
+                                ("leaf_bans_total", format!("bot={nick}"), obs.bans.load(Relaxed)),
+                                (
+                                    "leaf_op_requests_total",
+                                    format!("bot={nick}"),
+                                    obs.op_requests.load(Relaxed),
+                                ),
+                                (
+                                    "leaf_ctcp_replies_total",
+                                    format!("bot={nick}"),
+                                    obs.ctcp_replies.load(Relaxed),
+                                ),
+                                (
+                                    "leaf_flood_punishments_total",
+                                    format!("bot={nick}"),
+                                    obs.flood_punishments.load(Relaxed),
+                                ),
+                            ];
+                            // IRC traffic (today/lifetime split kept by
+                            // the leaf accountant; the hub's debug
+                            // surface merges it with its own rows).
+                            for row in irc_traffic.snapshot() {
+                                let (class, dir, today, lifetime) = row;
+                                if class != egregore_observability::traffic::TrafficClass::Irc {
+                                    continue;
+                                }
+                                for (scope, value) in [("today", today), ("lifetime", lifetime)] {
+                                    series.push((
+                                        "leaf_traffic_bytes",
+                                        format!("bot={nick},class=irc,dir={},scope={scope}", dir.name()),
+                                        value,
+                                    ));
+                                }
+                            }
+                            for (name, labels, value) in series {
+                                let _ = to_hub
+                                    .send(Frame::from_args(
+                                        "lo",
+                                        egregore_observability::lo::encode_lo(
+                                            &nick,
+                                            egregore_observability::classes::Class::Debug,
+                                            ts,
+                                            &format!("metric {name} {labels} {value}"),
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        }
                         let doc = replica.load_full();
                         // Cookie keys ride the shared state
                         // (`cookie-key` setting per channel).
@@ -383,6 +486,35 @@ fn map_engine_dest(dest: &str) -> egregore_irc::scheduler::Dest {
 // ---------------------------------------------------------------------
 // Coordination bridge (leaf side)
 // ---------------------------------------------------------------------
+
+/// Leaf-side observability cell: hub clock offset + counters that
+/// ride the lo metric snapshots.
+#[derive(Default)]
+struct LeafObs {
+    /// Hub-minus-local unix offset (ts beacon).
+    offset: std::sync::Mutex<i64>,
+    kicks: std::sync::atomic::AtomicU64,
+    bans: std::sync::atomic::AtomicU64,
+    op_requests: std::sync::atomic::AtomicU64,
+    ctcp_replies: std::sync::atomic::AtomicU64,
+    flood_punishments: std::sync::atomic::AtomicU64,
+}
+
+impl LeafObs {
+    fn set_offset(&self, hub_now: u64) {
+        let local = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut slot) = self.offset.lock() {
+            *slot = egregore_observability::lo::clock_offset(hub_now, local);
+        }
+    }
+
+    fn current_offset(&self) -> i64 {
+        self.offset.lock().map(|slot| *slot).unwrap_or(0)
+    }
+}
 
 /// Hub → engine signals on the coordination bridge.
 enum CoordSignal {
@@ -587,6 +719,35 @@ fn parse_rc(text: &str) -> RcCommand {
         "say" => RcCommand::Say(rest.join(" ")),
         other if !other.is_empty() => RcCommand::Unknown(other.to_string()),
         _ => RcCommand::Unknown(String::new()),
+    }
+}
+
+/// Count enforcement actions for the leaf metric snapshot.
+fn count_leaf_stats(obs: &LeafObs, action: &egregore_channels::engine::Action) {
+    use egregore_channels::engine::Action;
+    use std::sync::atomic::Ordering::Relaxed;
+    match action {
+        Action::Send { line, .. } => {
+            if line.starts_with("KICK ") {
+                obs.kicks.fetch_add(1, Relaxed);
+            } else if line.starts_with("MODE ") && line.contains(" +b ") {
+                obs.bans.fetch_add(1, Relaxed);
+            }
+        }
+        Action::Log(text) => {
+            if text.contains("flood") || text.contains("lockdown") {
+                obs.flood_punishments.fetch_add(1, Relaxed);
+            }
+        }
+        Action::Coord(event)
+            if matches!(
+                event,
+                egregore_channels::coordination::CoordEvent::OpRequest { .. }
+            ) =>
+        {
+            obs.op_requests.fetch_add(1, Relaxed);
+        }
+        _ => {}
     }
 }
 
@@ -803,6 +964,7 @@ async fn leaf_transport_loop(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut bridge: LeafBridge,
     release_key: Option<egregore_updates::artifact::ReleaseKey>,
+    obs: Arc<LeafObs>,
 ) {
     if hubs.is_empty() {
         report_leaf_event(&LeafEvent::ConnectFailed {
@@ -849,6 +1011,7 @@ async fn leaf_transport_loop(
                             &mut shutdown,
                             &mut bridge,
                             release_key.clone(),
+                            Arc::clone(&obs),
                         )
                         .await;
                     }
@@ -888,6 +1051,7 @@ async fn drive_tandem_session(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     bridge: &mut LeafBridge,
     release_key: Option<egregore_updates::artifact::ReleaseKey>,
+    obs: Arc<LeafObs>,
 ) {
     let my_nick = identity.nick.clone();
     let mut session =
@@ -1063,6 +1227,13 @@ async fn drive_tandem_session(
                                     if let Some(nick) = frame.args.first() {
                                         net.retain(|n| !n.eq_ignore_ascii_case(nick));
                                         let _ = announce_net(&net, &bridge.from_hub);
+                                    }
+                                }
+                                "ts" => {
+                                    if let Some(hub_now) =
+                                        egregore_observability::lo::decode_ts(&frame.args)
+                                    {
+                                        obs.set_offset(hub_now);
                                     }
                                 }
                                 "gi" | "mr" | "kl" | "aw" | "rc" => {
@@ -1387,14 +1558,27 @@ fn nick_from_user(user: &str) -> Option<&str> {
 // ---------------------------------------------------------------------
 
 /// Adapt an SSH subsystem channel writer to the botnet `LinkWriter`
-/// (the ssh crate cannot depend on the botnet crate).
-struct SshLinkWriter(Arc<ChannelWriter>);
+/// (the ssh crate cannot depend on the botnet crate); counts botnet
+/// tx bytes for the traffic accounting surface.
+struct SshLinkWriter(Arc<ChannelWriter>, Option<Arc<HubObs>>);
 
 impl LinkWriter for SshLinkWriter {
     fn write_bytes<'a>(
         &'a self,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        if let Some(obs) = &self.1 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            obs.traffic.record(
+                egregore_observability::traffic::TrafficClass::Botnet,
+                egregore_observability::traffic::Dir::Tx,
+                bytes.len() as u64,
+                now,
+            );
+        }
         Box::pin(self.0.write(bytes))
     }
 
@@ -1404,6 +1588,13 @@ impl LinkWriter for SshLinkWriter {
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(self.0.disconnect(reason))
     }
+}
+
+/// Observability handles shared with the replication engine.
+struct HubObs {
+    telemetry: Arc<egregore_observability::logger::Telemetry>,
+    metrics: Arc<egregore_observability::metrics::Metrics>,
+    traffic: Arc<egregore_observability::traffic::TrafficAccountant>,
 }
 
 /// Hub-side replication engine state (owned by one task).
@@ -1517,6 +1708,30 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // Observability (§14): telemetry (console + JSON log), metrics,
+    // traffic accounting, DNS cache, timer inventory.
+    let telemetry = egregore_observability::logger::Telemetry::new(
+        egregore_observability::logger::TelemetryConfig::from_env(Some(
+            state_dir.join("egregore.log.jsonl"),
+        )),
+    );
+    telemetry.start();
+    let metrics = std::sync::Arc::new(egregore_observability::metrics::Metrics::new());
+    let traffic = std::sync::Arc::new(egregore_observability::traffic::TrafficAccountant::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
+    let dns = std::sync::Arc::new(egregore_observability::dns::DnsCache::new(
+        std::time::Duration::from_secs(300),
+    ));
+    let timers = std::sync::Arc::new(egregore_observability::timers::TimerRegistry::new());
+    timers.register("web-session-sweeper", std::time::Duration::from_secs(60));
+    timers.register("console-autoaway", std::time::Duration::from_secs(60));
+    timers.register("tls-watch", std::time::Duration::from_secs(60));
+    timers.register("timesync-beacon", std::time::Duration::from_secs(60));
+
     let (deltas_tx, deltas_rx) = tokio::sync::mpsc::channel::<ShareDelta>(256);
     let (deploy_tx, deploy_rx) = tokio::sync::mpsc::channel::<egregore_web::mgmt::DeployJob>(16);
     let release_key = cfg
@@ -1585,6 +1800,13 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
             netview: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             tandem: sender.clone(),
             deploy: deploy_tx.clone(),
+            telemetry: std::sync::Arc::clone(&telemetry),
+            metrics: std::sync::Arc::clone(&metrics),
+            traffic: std::sync::Arc::clone(&traffic),
+            dns: std::sync::Arc::clone(&dns),
+            timers: std::sync::Arc::clone(&timers),
+            metrics_enabled: cfg.metrics_enabled.unwrap_or(false),
+            fake_counts: tandem.fake_counts_shared(),
             console: std::sync::Arc::new(tokio::sync::Mutex::new(
                 egregore_web::mgmt::ConsoleHub::new(),
             )),
@@ -1708,6 +1930,29 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    // Timesync beacon (§14): the hub's clock to all links every
+    // 60s; leaves normalize their forwarded log timestamps.
+    {
+        let beacon_state = Arc::clone(&web_state);
+        let beacon_sender = sender.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let frame = Frame::from_args("ts", egregore_observability::lo::encode_ts(now));
+                let bots: Vec<String> = beacon_state.netview.lock().await.keys().cloned().collect();
+                for bot in bots {
+                    let _ = beacon_sender.send_to(&bot, frame.clone()).await;
+                }
+            }
+        });
+    }
+
     // SSH event logger.
     let ssh_events = tokio::spawn(async move {
         while let Some(event) = events_rx.recv().await {
@@ -1720,9 +1965,118 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     // events to the engine.
     let (engine_tx, engine_rx) = tokio::sync::mpsc::channel::<HubTandemEvent>(64);
     let netview_state = Arc::clone(&web_state);
+    let obsv = Arc::clone(&web_state);
     let forwarder = tokio::spawn(async move {
+        // Bots seen up before: a later BotUp for the same nick is a
+        // task restart (reconnect after down/displacement).
+        let mut seen_up: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(event) = tandem.next_event().await {
             report_hub_tandem_event(&event);
+            // Fake-message counters (§14): cumulative per-nick spoofs.
+            for (bot, total) in tandem.fake_counts() {
+                obsv.metrics
+                    .set("fake_messages_total", &[("bot", bot.as_str())], total);
+            }
+            // Botnet rx accounting: decoded frame payloads inbound
+            // from the net (tx is counted at the link writers).
+            if let HubTandemEvent::Frame { frame, .. } = &event {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let frame_bytes = frame
+                    .args
+                    .iter()
+                    .map(|arg| u64::try_from(arg.len()).unwrap_or(0).saturating_add(1))
+                    .fold(
+                        u64::try_from(frame.code.len())
+                            .unwrap_or(0)
+                            .saturating_add(1),
+                        u64::saturating_add,
+                    );
+                obsv.traffic.record(
+                    egregore_observability::traffic::TrafficClass::Botnet,
+                    egregore_observability::traffic::Dir::Rx,
+                    frame_bytes,
+                    now,
+                );
+            }
+            // Metrics surface (§14).
+            match &event {
+                HubTandemEvent::BotUp { nick, .. } => {
+                    if seen_up.contains(nick) {
+                        obsv.metrics.incr("task_restarts_total", &[("bot", nick)]);
+                    }
+                    seen_up.insert(nick.clone());
+                    obsv.metrics
+                        .set("link_state", &[("bot", nick), ("state", "up")], 1);
+                }
+                HubTandemEvent::BotDown { nick, .. } | HubTandemEvent::Displaced { nick } => {
+                    obsv.metrics
+                        .set("link_state", &[("bot", nick), ("state", "down")], 1);
+                }
+                HubTandemEvent::Rtt { nick, millis } => {
+                    obsv.metrics.set("rtt_ms", &[("bot", nick)], *millis);
+                }
+                HubTandemEvent::DroppedLine { .. } => {
+                    obsv.metrics.incr("tandem_dropped_total", &[]);
+                }
+                HubTandemEvent::ImposterBlocked { link_nick, .. } => {
+                    obsv.metrics
+                        .incr("imposter_blocked_total", &[("bot", link_nick)]);
+                }
+                HubTandemEvent::Frame { from, frame } if frame.code == "df" => {
+                    // Op-cookie / hijack deflags carry the failure
+                    // class in the policy argument.
+                    if frame.arg(1) == Some("cookie") || frame.arg(1) == Some("hijack") {
+                        obsv.metrics
+                            .incr("op_cookie_failures_total", &[("bot", from)]);
+                    }
+                }
+                HubTandemEvent::Frame { from, frame } if frame.code == "lo" => {
+                    // Forwarded leaf telemetry: console + registry.
+                    if let Some(log) = egregore_observability::lo::decode_lo(&frame.args) {
+                        if let Some(rest) = log.message.strip_prefix("metric ") {
+                            // metric <name> <k=v,k=v|-> <value>
+                            let parts: Vec<&str> = rest.split(' ').collect();
+                            if let [name, label_spec, value_spec] = parts.as_slice() {
+                                let labels: Vec<(String, String)> = if *label_spec == "-" {
+                                    Vec::new()
+                                } else {
+                                    label_spec
+                                        .split(',')
+                                        .filter_map(|pair| {
+                                            pair.split_once('=')
+                                                .map(|(k, v)| (k.to_string(), v.to_string()))
+                                        })
+                                        .collect()
+                                };
+                                let label_refs: Vec<(&str, &str)> = labels
+                                    .iter()
+                                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                                    .collect();
+                                if let Ok(value) = value_spec.parse::<u64>() {
+                                    obsv.metrics.set(name, &label_refs, value);
+                                    continue;
+                                }
+                            }
+                        }
+                        let line = format!(
+                            "[{} {}] {}",
+                            log.from,
+                            egregore_observability::logger::civil_stamp(log.ts_unix),
+                            log.message
+                        );
+                        obsv.telemetry.log(log.class, &log.from, &line);
+                        obsv.console
+                            .lock()
+                            .await
+                            .broadcast_class(&line, log.class.letter())
+                            .await;
+                    }
+                }
+                _ => {}
+            }
             match &event {
                 HubTandemEvent::BotUp { nick, version } => {
                     let rendered = version
@@ -1752,11 +2106,22 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
                 HubTandemEvent::Frame { from, frame } if frame.code == "c" => {
                     let line = frame.args.join(" ");
                     if !line.is_empty() {
+                        let bytes = line.len() as u64;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        obsv.traffic.record(
+                            egregore_observability::traffic::TrafficClass::Console,
+                            egregore_observability::traffic::Dir::Rx,
+                            bytes,
+                            now,
+                        );
                         netview_state
                             .console
                             .lock()
                             .await
-                            .broadcast(&format!("{from}: {line}"))
+                            .broadcast_class(&format!("{from}: {line}"), 'o')
                             .await;
                     }
                 }
@@ -1782,6 +2147,11 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     // The replication engine: one task owning link routing, the sync
     // lifecycle, delta fanout with journals, delegated mutations,
     // and fleet deploys.
+    let hub_obs = Arc::new(HubObs {
+        telemetry: Arc::clone(&telemetry),
+        metrics: Arc::clone(&metrics),
+        traffic: Arc::clone(&traffic),
+    });
     let engine = tokio::spawn(replication_engine(
         Arc::clone(&actor),
         attach,
@@ -1792,6 +2162,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         deploy_rx,
         release_key,
         artifacts_dir,
+        Some(Arc::clone(&hub_obs)),
         shutdown_tx.subscribe(),
     ));
 
@@ -1808,6 +2179,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     if let Some(web) = web {
         web.abort();
     }
+    telemetry.stop();
     // The engine task is aborted, so this Arc is unique again: final
     // flush of dirty state.
     match Arc::try_unwrap(actor) {
@@ -1835,11 +2207,33 @@ async fn replication_engine(
     mut deploy_rx: tokio::sync::mpsc::Receiver<egregore_web::mgmt::DeployJob>,
     release_key: Option<egregore_updates::artifact::ReleaseKey>,
     artifacts_dir: PathBuf,
+    obs: Option<Arc<HubObs>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut engine = SyncEngine::new();
     // Killed-bot reports within the escalation window (kl).
     let mut kills: HashMap<String, std::time::Instant> = HashMap::new();
+    // Queue-depth gauges (§14): refreshed each engine-loop wake.
+    let queue_gauges = |links_rx: &tokio::sync::mpsc::Receiver<server::SubsystemLink>,
+                        engine_rx: &tokio::sync::mpsc::Receiver<HubTandemEvent>,
+                        deltas_rx: &tokio::sync::mpsc::Receiver<ShareDelta>,
+                        deploy_rx: &tokio::sync::mpsc::Receiver<egregore_web::mgmt::DeployJob>,
+                        obs: &Option<Arc<HubObs>>| {
+        if let Some(obs) = obs {
+            for (queue, depth) in [
+                ("links", links_rx.len()),
+                ("engine", engine_rx.len()),
+                ("deltas", deltas_rx.len()),
+                ("deploy", deploy_rx.len()),
+            ] {
+                obs.metrics.set(
+                    "queue_depth",
+                    &[("queue", queue)],
+                    u64::try_from(depth).unwrap_or(0),
+                );
+            }
+        }
+    };
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
@@ -1871,7 +2265,10 @@ async fn replication_engine(
                         let converted = Link {
                             user: link.user.clone(),
                             reader: link.reader,
-                            writer: Arc::new(SshLinkWriter(link.writer)),
+                            writer: Arc::new(SshLinkWriter(
+                                link.writer,
+                                obs.as_ref().map(Arc::clone),
+                            )),
                         };
                         if attach.send(converted).await.is_err() {
                             break;
@@ -1934,12 +2331,13 @@ async fn replication_engine(
             deploy = deploy_rx.recv() => {
                 let Some(deploy) = deploy else { continue };
                 handle_deploy(
-                    &actor, &sender, &mut engine, &release_key, &artifacts_dir, deploy,
+                    &actor, &mut engine, &release_key, &artifacts_dir, &obs, deploy,
                 )
                 .await;
             }
             else => break,
         }
+        queue_gauges(&links_rx, &engine_rx, &deltas_rx, &deploy_rx, &obs);
     }
 }
 
@@ -2062,18 +2460,28 @@ async fn handle_deflag(
 /// it in the artifacts dir, and offer the framed transfer to every
 /// eligible linked bot (update-hub flag + buildts comparison, or
 /// force). Results go to the partyline console.
+#[allow(clippy::too_many_arguments)]
 async fn handle_deploy(
     actor: &Arc<state_actor::StateActor>,
-    sender: &TandemHubSender,
     engine: &mut SyncEngine,
     release_key: &Option<egregore_updates::artifact::ReleaseKey>,
     artifacts_dir: &std::path::Path,
+    obs: &Option<Arc<HubObs>>,
     deploy: egregore_web::mgmt::DeployJob,
 ) {
+    let hub_log = |class: egregore_observability::classes::Class, line: &str| {
+        if let Some(obs) = obs {
+            obs.telemetry.log(class, "hub", line);
+        }
+    };
     let Some(key) = release_key else {
         eprintln!(
             "egregore: DEPLOY rejected — hub config has no release_key \
              pinned; cannot verify artifacts"
+        );
+        hub_log(
+            egregore_observability::classes::Class::Errors,
+            "DEPLOY rejected — hub config has no release_key pinned",
         );
         return;
     };
@@ -2081,6 +2489,10 @@ async fn handle_deploy(
         eprintln!(
             "egregore: SECURITY: DEPLOY rejected — artifact \
              verification failed ({err})"
+        );
+        hub_log(
+            egregore_observability::classes::Class::Errors,
+            &format!("SECURITY: DEPLOY rejected — artifact verification failed ({err})"),
         );
         return;
     }
@@ -2093,7 +2505,28 @@ async fn handle_deploy(
             deploy.sig.trim(),
         );
     }
-    // Frame the transfer once.
+    // Frame the transfer once; account the transfer bytes.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(obs) = obs {
+        obs.traffic.record(
+            egregore_observability::traffic::TrafficClass::Transfer,
+            egregore_observability::traffic::Dir::Tx,
+            deploy.artifact.len() as u64,
+            now,
+        );
+        obs.metrics.incr("deploys_total", &[]);
+        hub_log(
+            egregore_observability::classes::Class::Files,
+            &format!(
+                "DEPLOY {} accepted ({} bytes, sig verified) — offering to the fleet",
+                deploy.version,
+                deploy.artifact.len()
+            ),
+        );
+    }
     let Ok(wire) = egregore_updates::wire::frame(&deploy.sig, &deploy.artifact) else {
         eprintln!("egregore: DEPLOY framing failed (oversized artifact)");
         return;

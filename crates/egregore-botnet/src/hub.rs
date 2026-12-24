@@ -187,6 +187,10 @@ pub struct TandemHub {
     events: mpsc::Receiver<HubTandemEvent>,
     sender: TandemHubSender,
     core: JoinHandle<()>,
+    /// Cumulative anti-spoof counters per link nick (wraith
+    /// fake-message parity): every spoofed-origin frame counts, even
+    /// when the alert event is rate-limited.
+    fake_counts: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl TandemHub {
@@ -205,6 +209,29 @@ impl TandemHub {
         self.sender.send_to(nick, frame).await
     }
 
+    /// The shared fake-message counter map (for debug surfaces that
+    /// live outside this crate).
+    pub fn fake_counts_shared(&self) -> Arc<std::sync::Mutex<HashMap<String, u64>>> {
+        Arc::clone(&self.fake_counts)
+    }
+
+    /// Cumulative fake-message (spoofed-origin) counts per link nick,
+    /// sorted by nick. Survives link churn: counters are keyed by nick
+    /// and never reset.
+    pub fn fake_counts(&self) -> Vec<(String, u64)> {
+        match self.fake_counts.lock() {
+            Ok(counts) => {
+                let mut rows: Vec<(String, u64)> = counts
+                    .iter()
+                    .map(|(nick, total)| ((*nick).clone(), *total))
+                    .collect();
+                rows.sort();
+                rows
+            }
+            Err(poisoned) => poisoned.into_inner().drain().collect(),
+        }
+    }
+
     /// Stop the actor: cancel the core task and drain events.
     pub async fn stop(self) {
         let TandemHub {
@@ -212,9 +239,11 @@ impl TandemHub {
             mut events,
             sender,
             core,
+            fake_counts,
         } = self;
         drop(attach);
         drop(sender);
+        drop(fake_counts);
         core.abort();
         let _ = core.await;
         while events.recv().await.is_some() {}
@@ -226,6 +255,7 @@ pub async fn run_hub(identity: HubIdentity, options: HubOptions) -> TandemHub {
     let (attach_tx, attach_rx) = mpsc::channel::<Link>(16);
     let (core_tx, core_rx) = mpsc::channel::<CoreMsg>(256);
     let (events_tx, events_rx) = mpsc::channel(256);
+    let fake_counts = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     let core = tokio::spawn(core_task(
         identity,
@@ -234,6 +264,7 @@ pub async fn run_hub(identity: HubIdentity, options: HubOptions) -> TandemHub {
         core_tx.clone(),
         core_rx,
         events_tx,
+        Arc::clone(&fake_counts),
     ));
 
     TandemHub {
@@ -241,6 +272,7 @@ pub async fn run_hub(identity: HubIdentity, options: HubOptions) -> TandemHub {
         events: events_rx,
         sender: TandemHubSender { core_tx },
         core,
+        fake_counts,
     }
 }
 
@@ -261,6 +293,7 @@ async fn core_task(
     core_tx: mpsc::Sender<CoreMsg>,
     mut core_rx: mpsc::Receiver<CoreMsg>,
     events: mpsc::Sender<HubTandemEvent>,
+    fake_counts: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 ) {
     let mut links: HashMap<u64, LinkState> = HashMap::new();
     let mut next_link_id: u64 = 0;
@@ -362,7 +395,14 @@ async fn core_task(
             }
             CoreMsg::Frame(link_id, frame) => {
                 handle_frame(
-                    &mut links, &identity, &options, &core_tx, &events, link_id, frame,
+                    &mut links,
+                    &identity,
+                    &options,
+                    &core_tx,
+                    &events,
+                    &fake_counts,
+                    link_id,
+                    frame,
                 )
                 .await;
             }
@@ -479,6 +519,7 @@ async fn handle_frame(
     options: &HubOptions,
     core_tx: &mpsc::Sender<CoreMsg>,
     events: &mpsc::Sender<HubTandemEvent>,
+    fake_counts: &Arc<std::sync::Mutex<HashMap<String, u64>>>,
     link_id: u64,
     frame: Frame,
 ) {
@@ -645,6 +686,12 @@ async fn handle_frame(
     if codec::ORIGIN_FIRST_CODES.contains(&frame.code.as_str()) {
         if let Some(claimed) = frame.arg(0).and_then(Frame::origin_nick) {
             if claimed != nick {
+                // Every spoofed frame counts (fake-message counter);
+                // only the alert event is rate-limited.
+                if let Ok(mut counts) = fake_counts.lock() {
+                    let entry = counts.entry(nick.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
                 let now = Instant::now();
                 let report = match links.get(&link_id).and_then(|state| state.last_alert) {
                     None => true,

@@ -80,7 +80,7 @@ pub enum Command {
 }
 
 /// Driver configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub nick: String,
     pub jupenick: Option<String>,
@@ -98,6 +98,29 @@ pub struct ClientConfig {
     pub stoned_timeout: Duration,
     /// Wait between connect attempts (wraith `server-cycle-wait`).
     pub reconnect_wait: Duration,
+    /// Traffic-accounting hook: called with (bytes, is_tx) for every
+    /// line read from or written to the IRC server (payload bytes,
+    /// excluding the CRLF on tx). None disables accounting.
+    pub byte_hook: Option<std::sync::Arc<dyn Fn(u64, bool) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("nick", &self.nick)
+            .field("jupenick", &self.jupenick)
+            .field("ident", &self.ident)
+            .field("realname", &self.realname)
+            .field("pool", &self.pool)
+            .field("use_deaf", &self.use_deaf)
+            .field("use_callerid", &self.use_callerid)
+            .field("usermodes", &self.usermodes)
+            .field("ping_interval", &self.ping_interval)
+            .field("stoned_timeout", &self.stoned_timeout)
+            .field("reconnect_wait", &self.reconnect_wait)
+            .field("byte_hook", &self.byte_hook.is_some())
+            .finish()
+    }
 }
 
 impl ClientConfig {
@@ -114,6 +137,7 @@ impl ClientConfig {
             ping_interval: PING_INTERVAL,
             stoned_timeout: STONED_TIMEOUT,
             reconnect_wait: crate::pool::DEFAULT_CYCLE_WAIT,
+            byte_hook: None,
         }
     }
 }
@@ -383,6 +407,9 @@ async fn run_session(
                     if write_half.write_all(format!("{line}\r\n").as_bytes()).await.is_err() {
                         break;
                     }
+                    if let Some(hook) = config.byte_hook.as_ref() {
+                        hook(line.len() as u64, true);
+                    }
                 }
             }
             _ = ping_interval.tick() => {
@@ -420,6 +447,9 @@ async fn run_session(
             line = reader.next_line() => {
                 match line {
                     Ok(Some(text)) => {
+                        if let Some(hook) = config.byte_hook.as_ref() {
+                            hook(text.len() as u64, false);
+                        }
                         // Untrusted posture: poison lines are dropped
                         // by the framer/parser; anything that parses
                         // is dispatched.

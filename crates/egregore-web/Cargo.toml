@@ -11,6 +11,7 @@ egregore-core = { path = "../egregore-core" }
 egregore-store = { path = "../egregore-store" }
 egregore-ssh = { path = "../egregore-ssh" }
 egregore-botnet = { path = "../egregore-botnet" }
+egregore-observability = { path = "../egregore-observability" }
 futures-util = "0.3"
 argon2 = "0.5"
 axum = { version = "0.7", features = ["ws"] }

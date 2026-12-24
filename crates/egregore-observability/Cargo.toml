@@ -1,0 +1,18 @@
+[package]
+name = "egregore-observability"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Structured telemetry: console classes, redaction, traffic accounting, metrics"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

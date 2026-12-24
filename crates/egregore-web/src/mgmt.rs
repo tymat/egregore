@@ -1190,8 +1190,23 @@ pub async fn bots_view(State(state): State<SharedWeb>, headers: HeaderMap) -> Re
     Json(serde_json::json!({"ok": true, "bots": bots})).into_response()
 }
 
-/// Text-format metrics (flag-gated).
+/// Text-format metrics: the full registry when `metrics_enabled`
+/// is set (public scrape, §14 flag-gating); otherwise the basic
+/// series behind the admin gate as before.
 pub async fn metrics(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if state.metrics_enabled {
+        let mut out = String::new();
+        out.push_str(&basic_metrics(&state).await);
+        out.push_str(&state.metrics.render());
+        return (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            out,
+        )
+            .into_response();
+    }
     let caller = caller(&state, &headers).await;
     let Some(caller) = caller else {
         return refuse(&state, None, "metrics").await;
@@ -1199,6 +1214,15 @@ pub async fn metrics(State(state): State<SharedWeb>, headers: HeaderMap) -> Resp
     if !require(caller.flags, Flags::ADMIN | Flags::OWNER | Flags::MASTER) {
         return refuse(&state, Some(&caller), "metrics").await;
     }
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        basic_metrics(&state).await,
+    )
+        .into_response()
+}
+
+/// The basic fleet/state series (both metrics paths share them).
+async fn basic_metrics(state: &SharedWeb) -> String {
     let snapshot = state.actor.snapshot();
     let netview = state.netview.lock().await;
     let linked = netview.len();
@@ -1221,6 +1245,16 @@ pub async fn metrics(State(state): State<SharedWeb>, headers: HeaderMap) -> Resp
     out.push_str("# TYPE egregore_sessions_active gauge\n");
     let sessions = state.sessions.lock().await.len();
     out.push_str(&format!("egregore_sessions_active {sessions}\n"));
+    // Role assignments: per-user access flags (the role bits) and the
+    // bot flag (BTreeMap iteration is already sorted).
+    out.push_str("# TYPE egregore_user_flags gauge\n");
+    for (handle, record) in snapshot.users.iter() {
+        let escaped = handle.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "egregore_user_flags{{handle=\"{escaped}\", bot=\"{}\"}} {}\n",
+            record.bot, record.flags
+        ));
+    }
     for (nick, live) in netview.iter() {
         if let Some(rtt) = live.rtt_ms {
             out.push_str(&format!(
@@ -1228,7 +1262,7 @@ pub async fn metrics(State(state): State<SharedWeb>, headers: HeaderMap) -> Resp
             ));
         }
     }
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
+    out
 }
 
 // ---------------------------------------------------------------------
@@ -1369,9 +1403,9 @@ fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
             .position(|c| *c == byte)
             .ok_or_else(|| "artifact_b64 is not valid base64".to_string())?;
         acc = (acc << 6) | u32::try_from(value).unwrap_or(0);
-        bits += 6;
+        bits = bits.saturating_add(6);
         if bits >= 8 {
-            bits -= 8;
+            bits = bits.saturating_sub(8);
             out.push(u8::try_from((acc >> bits) & 0xff).unwrap_or(0));
         }
     }
@@ -1411,6 +1445,17 @@ pub async fn fleet_deploy(
             .into_response();
     }
     let artifact_len = artifact.len();
+    // Transfer accounting (rx): the artifact upload as received.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    state.traffic.record(
+        egregore_observability::traffic::TrafficClass::Transfer,
+        egregore_observability::traffic::Dir::Rx,
+        u64::try_from(artifact_len).unwrap_or(0),
+        now,
+    );
     let sent = state
         .deploy
         .send(DeployJob {
@@ -1526,6 +1571,197 @@ pub async fn fleet_versions(State(state): State<SharedWeb>, headers: HeaderMap) 
             .cmp(b.get("bot").and_then(|v| v.as_str()).unwrap_or(""))
     });
     Json(serde_json::json!({"ok": true, "bots": rows, "linked": rows.len()})).into_response()
+}
+
+/// Set the caller's console-class subscription (letters).
+#[derive(serde::Deserialize)]
+pub struct ConsoleFlagsRequest {
+    /// Class letters, e.g. "mjke" (wraith console flags parity).
+    pub flags: String,
+}
+
+pub async fn profile_console_flags(
+    State(state): State<SharedWeb>,
+    headers: HeaderMap,
+    Json(request): Json<ConsoleFlagsRequest>,
+) -> Response {
+    let caller = caller(&state, &headers).await;
+    let Some(caller) = caller else {
+        return refuse(&state, None, "console flags").await;
+    };
+    let Some(set) = egregore_observability::classes::ClassSet::from_letters(&request.flags) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "flags must contain at least one valid class letter"
+            })),
+        )
+            .into_response();
+    };
+    let handle = caller.handle.clone();
+    let outcome = state
+        .actor
+        .mutate(Box::new(move |doc: &mut StateDocument| {
+            if let Some(record) = doc.users.get_mut(&handle) {
+                record
+                    .set
+                    .insert("console-flags".to_string(), set.letters());
+            }
+            Ok(None)
+        }))
+        .await;
+    if let Err(reason) = outcome {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": reason})),
+        )
+            .into_response();
+    }
+    audit(&state, "console-flags", &set.letters(), &caller.email).await;
+    Json(serde_json::json!({"ok": true, "flags": set.letters()})).into_response()
+}
+
+// ---------------------------------------------------------------------
+// Observability (§14): metrics + debug surfaces
+// ---------------------------------------------------------------------
+
+async fn debug_gate(state: &SharedWeb, headers: &HeaderMap, what: &str) -> Option<Response> {
+    let caller = caller(state, headers).await;
+    let Some(caller) = caller else {
+        return Some(refuse(state, None, what).await);
+    };
+    if !require(caller.flags, GLOBAL_MANAGER) {
+        return Some(refuse(state, Some(&caller), what).await);
+    }
+    None
+}
+
+pub async fn debug_timers(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if let Some(refused) = debug_gate(&state, &headers, "debug timers").await {
+        return refused;
+    }
+    let rows: Vec<serde_json::Value> = state
+        .timers
+        .snapshot()
+        .into_iter()
+        .map(|(name, interval, age)| {
+            serde_json::json!({"name": name, "interval_s": interval, "age_s": age})
+        })
+        .collect();
+    Json(serde_json::json!({"ok": true, "timers": rows})).into_response()
+}
+
+pub async fn debug_connections(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if let Some(refused) = debug_gate(&state, &headers, "debug connections").await {
+        return refused;
+    }
+    let view = state.netview.lock().await;
+    // Botnet fake-message counters (wraith parity): cumulative
+    // spoofed-origin frames per link nick.
+    let fakes = match state.fake_counts.lock() {
+        Ok(counts) => counts.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let fake_total = fakes
+        .values()
+        .fold(0u64, |sum, count| sum.saturating_add(*count));
+    let rows: Vec<serde_json::Value> = view
+        .iter()
+        .map(|(nick, live)| {
+            serde_json::json!({
+                "bot": nick,
+                "version": live.version,
+                "rtt_ms": live.rtt_ms,
+                "state": "up",
+                "fake_messages": fakes.get(nick.as_str()).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "hub": {"name": state.hub_name, "ssh_port": state.hub_port},
+        "connections": rows,
+        "fake_messages_total": fake_total,
+    }))
+    .into_response()
+}
+
+pub async fn debug_dns(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if let Some(refused) = debug_gate(&state, &headers, "debug dns").await {
+        return refused;
+    }
+    let (rows, (total, hits)) = state.dns.snapshot();
+    Json(serde_json::json!({
+        "ok": true,
+        "lookups": total,
+        "cache_hits": hits,
+        "entries": rows.into_iter().map(|(host, age, hits)| {
+            serde_json::json!({"host": host, "age_s": age, "hits": hits})
+        }).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+pub async fn debug_dns_flush(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if let Some(refused) = debug_gate(&state, &headers, "debug dns flush").await {
+        return refused;
+    }
+    let flushed = state.dns.flush();
+    audit(&state, "dns-flush", &format!("{flushed} entries"), "debug").await;
+    Json(serde_json::json!({"ok": true, "flushed": flushed})).into_response()
+}
+
+/// Traffic accounting snapshot (today/lifetime per class × dir).
+pub async fn debug_traffic(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if let Some(refused) = debug_gate(&state, &headers, "debug traffic").await {
+        return refused;
+    }
+    let rows: Vec<serde_json::Value> = state
+        .traffic
+        .snapshot()
+        .into_iter()
+        .map(|(class, dir, today, lifetime)| {
+            serde_json::json!({
+                "class": class.name(),
+                "dir": dir.name(),
+                "today": today,
+                "today_h": egregore_observability::traffic::format_bytes(today),
+                "lifetime": lifetime,
+                "lifetime_h": egregore_observability::traffic::format_bytes(lifetime),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "traffic": rows,
+        // Leaf-plane IRC traffic (leaves own the IRC connections):
+        // forwarded via lo into the registry with today/lifetime
+        // scopes maintained leaf-side.
+        "leaf_traffic": state
+            .metrics
+            .series("leaf_traffic_bytes")
+            .into_iter()
+            .map(|(labels, value)| {
+                let label = |key: &str| {
+                    labels
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                serde_json::json!({
+                    "bot": label("bot"),
+                    "class": label("class"),
+                    "dir": label("dir"),
+                    "scope": label("scope"),
+                    "bytes": value,
+                    "bytes_h": egregore_observability::traffic::format_bytes(value),
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------
@@ -1674,8 +1910,15 @@ impl ConsoleHub {
 
     /// Broadcast a line; disconnected clients are dropped.
     pub async fn broadcast(&mut self, line: &str) {
+        self.broadcast_class(line, 'o').await;
+    }
+
+    /// Broadcast a line tagged with a console class letter; clients
+    /// filter by their own subscriptions at delivery.
+    pub async fn broadcast_class(&mut self, line: &str, class: char) {
+        let tagged = format!("{class}|{line}");
         self.clients.retain(|tx| {
-            let _ = tx.try_send(line.to_string());
+            let _ = tx.try_send(tagged.clone());
             !tx.is_closed()
         });
     }
@@ -1700,28 +1943,67 @@ pub async fn console(
         return refuse(&state, Some(&caller), "console").await;
     }
     let hub = Arc::clone(&state.console);
-    upgrade.on_upgrade(move |socket| console_session(socket, hub, caller.handle))
+    // Per-user console classes: the user record's `console-flags`
+    // set entry (letters), defaulting to the standard view.
+    let flags = state
+        .actor
+        .snapshot()
+        .user(&caller.handle)
+        .and_then(|record| record.set.get("console-flags").cloned())
+        .unwrap_or_default();
+    let handle = caller.handle.clone();
+    let traffic = std::sync::Arc::clone(&state.traffic);
+    upgrade.on_upgrade(move |socket| console_session(socket, hub, handle, flags, traffic))
 }
 
 async fn console_session(
     socket: WebSocket,
     hub: Arc<tokio::sync::Mutex<ConsoleHub>>,
     handle: String,
+    flags: String,
+    traffic: std::sync::Arc<egregore_observability::traffic::TrafficAccountant>,
 ) {
+    let subscription = egregore_observability::classes::ClassSet::from_letters(&flags)
+        .unwrap_or_else(egregore_observability::classes::ClassSet::default_view);
     let mut rx = hub.lock().await.subscribe();
     let (mut sender, mut receiver) = socket.split();
-    let _ = sender
-        .send(Message::Text(format!(
-            "* welcome, {handle} (channel 0 main)"
-        )))
-        .await;
+    let console_tx = |bytes: usize| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        traffic.record(
+            egregore_observability::traffic::TrafficClass::Console,
+            egregore_observability::traffic::Dir::Tx,
+            u64::try_from(bytes).unwrap_or(0),
+            now,
+        );
+    };
+    let welcome = format!("* welcome, {handle} (channel 0 main)");
+    if sender.send(Message::Text(welcome.clone())).await.is_ok() {
+        console_tx(welcome.len());
+    }
     loop {
         tokio::select! {
             line = rx.recv() => {
                 match line {
                     Some(line) => {
-                        if sender.send(Message::Text(line)).await.is_err() {
-                            break;
+                        // Tagged "c|text" deliveries respect the
+                        // user's console-class subscription.
+                        let (class, text) = line.split_once('|').unwrap_or(("o", &line));
+                        let allowed = class
+                            .chars()
+                            .next()
+                            .and_then(egregore_observability::classes::Class::from_letter)
+                            .map(|class| subscription.contains(class))
+                            .unwrap_or(true);
+                        if allowed {
+                            let sent = sender.send(Message::Text(text.to_string())).await.is_ok();
+                            if sent {
+                                console_tx(text.len());
+                            } else {
+                                break;
+                            }
                         }
                     }
                     None => break,

@@ -334,6 +334,32 @@ async fn origin_spoofing_is_blocked() {
     }
     assert!(saw_block, "imposter alert must fire");
     assert!(!saw_delivered, "spoofed frame must not be delivered");
+
+    // Fake-message counters (§14): every spoofed frame counts, even
+    // past the alert rate limit.
+    for _ in 0..2 {
+        a.session
+            .outbound
+            .send(Frame::new("p", &["evil@soothed", "victim@rewound", "hi"]))
+            .await
+            .unwrap();
+    }
+    let mut counted = false;
+    let mut deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(5))
+        .unwrap_or_else(tokio::time::Instant::now);
+    while tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout(FAST * 4, hub.next_event()).await;
+        if hub.fake_counts() == vec![("rewound".to_string(), 3u64)] {
+            counted = true;
+            break;
+        }
+    }
+    assert!(
+        counted,
+        "every spoofed frame must count: {:?}",
+        hub.fake_counts()
+    );
     hub.stop().await;
     a.session.stop().await;
 }

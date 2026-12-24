@@ -44,6 +44,18 @@ pub struct WebState {
     /// Fleet deploy requests → the hub replication engine
     /// (verified + offered over the update subsystem).
     pub deploy: tokio::sync::mpsc::Sender<crate::mgmt::DeployJob>,
+    /// Observability (§14): telemetry hub, metrics registry, traffic
+    /// accounting, DNS cache, timer inventory.
+    pub telemetry: std::sync::Arc<egregore_observability::logger::Telemetry>,
+    pub metrics: std::sync::Arc<egregore_observability::metrics::Metrics>,
+    pub traffic: std::sync::Arc<egregore_observability::traffic::TrafficAccountant>,
+    pub dns: std::sync::Arc<egregore_observability::dns::DnsCache>,
+    pub timers: std::sync::Arc<egregore_observability::timers::TimerRegistry>,
+    /// Whether /metrics is served (flag-gated).
+    pub metrics_enabled: bool,
+    /// Botnet fake-message counters (spoofed-origin frames per link
+    /// nick), shared with the tandem hub actor (wraith parity).
+    pub fake_counts: std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Hub-side facts for the enrollment wizard.
     pub authorized_keys_path: PathBuf,
     pub hostkey_path: PathBuf,
@@ -121,6 +133,21 @@ pub fn router(state: SharedWeb) -> Router {
         .route("/api/v1/fleet", post(crate::mgmt::fleet_command))
         // Deploy uploads carry whole release binaries (base64):
         // bounded at 256 MiB on this route only.
+        .route("/api/v1/debug/timers", get(crate::mgmt::debug_timers))
+        .route(
+            "/api/v1/debug/connections",
+            get(crate::mgmt::debug_connections),
+        )
+        .route("/api/v1/debug/dns", get(crate::mgmt::debug_dns))
+        .route(
+            "/api/v1/debug/dns/flush",
+            post(crate::mgmt::debug_dns_flush),
+        )
+        .route("/api/v1/debug/traffic", get(crate::mgmt::debug_traffic))
+        .route(
+            "/api/v1/profile/console-flags",
+            post(crate::mgmt::profile_console_flags),
+        )
         .route(
             "/api/v1/fleet/deploy",
             post(crate::mgmt::fleet_deploy)

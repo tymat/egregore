@@ -137,6 +137,21 @@ async fn harness() -> Harness {
         netview: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         tandem: hub.sender(),
         deploy: tokio::sync::mpsc::channel(1).0,
+        telemetry: egregore_observability::logger::Telemetry::new(
+            egregore_observability::logger::TelemetryConfig {
+                console: false,
+                json_path: None,
+                filter: egregore_observability::classes::ClassSet::default_view(),
+            },
+        ),
+        metrics: std::sync::Arc::new(egregore_observability::metrics::Metrics::new()),
+        traffic: std::sync::Arc::new(egregore_observability::traffic::TrafficAccountant::new(0)),
+        dns: std::sync::Arc::new(egregore_observability::dns::DnsCache::new(
+            std::time::Duration::from_secs(60),
+        )),
+        timers: std::sync::Arc::new(egregore_observability::timers::TimerRegistry::new()),
+        metrics_enabled: false,
+        fake_counts: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         console: Arc::new(tokio::sync::Mutex::new(
             egregore_web::mgmt::ConsoleHub::new(),
         )),
@@ -237,11 +252,42 @@ async fn rbac_matrix() {
             403,
         ),
         (plain.clone(), "DELETE", "/api/v1/users/plain", None, 403),
-        (plain, "GET", "/api/v1/users/plain", None, 200),
+        (plain.clone(), "GET", "/api/v1/users/plain", None, 200),
         // Master: full management surface.
         (master.clone(), "GET", "/api/v1/users", None, 200),
         (master.clone(), "GET", "/api/v1/audit", None, 200),
         (master.clone(), "GET", "/metrics", None, 200),
+        // Debug surfaces (§14): master-gated, refused for plain users.
+        (plain.clone(), "GET", "/api/v1/debug/timers", None, 403),
+        (plain.clone(), "GET", "/api/v1/debug/connections", None, 403),
+        (plain.clone(), "GET", "/api/v1/debug/dns", None, 403),
+        (plain.clone(), "GET", "/api/v1/debug/traffic", None, 403),
+        (master.clone(), "GET", "/api/v1/debug/timers", None, 200),
+        (
+            master.clone(),
+            "GET",
+            "/api/v1/debug/connections",
+            None,
+            200,
+        ),
+        (master.clone(), "GET", "/api/v1/debug/dns", None, 200),
+        (master.clone(), "GET", "/api/v1/debug/traffic", None, 200),
+        // Per-user console-class subscriptions (§14): party users may
+        // set their own view; anonymous is refused.
+        (
+            None,
+            "POST",
+            "/api/v1/profile/console-flags",
+            Some(serde_json::json!({"flags": "eko"})),
+            403,
+        ),
+        (
+            plain.clone(),
+            "POST",
+            "/api/v1/profile/console-flags",
+            Some(serde_json::json!({"flags": "eko"})),
+            200,
+        ),
         (
             master,
             "POST",

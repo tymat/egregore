@@ -366,13 +366,12 @@ fn cmd_enroll(
 /// Ed25519 signature (the `<file>.sig` content) and the verifying
 /// key hex to pin as `release_key`.
 fn cmd_sign_artifact(seed: &str, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let raw = hex_decode(seed)
-        .ok_or_else(|| "seed must be 64 hex chars (32 bytes)".to_string())?;
+    let raw = hex_decode(seed).ok_or_else(|| "seed must be 64 hex chars (32 bytes)".to_string())?;
     let bytes: [u8; 32] = raw
         .try_into()
         .map_err(|_| "seed must be exactly 32 bytes (64 hex chars)".to_string())?;
-    let artifact = std::fs::read(file)
-        .map_err(|err| format!("cannot read `{}`: {err}", file.display()))?;
+    let artifact =
+        std::fs::read(file).map_err(|err| format!("cannot read `{}`: {err}", file.display()))?;
     let signer = egregore_updates::artifact::ReleaseSigner::from_bytes(&bytes);
     println!("{}", signer.sign(&artifact));
     eprintln!(

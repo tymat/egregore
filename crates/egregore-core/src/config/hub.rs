@@ -129,6 +129,10 @@ pub struct HubConfig {
     /// Where verified artifacts live (default: <state dir>/artifacts).
     #[serde(default)]
     pub artifacts_dir: Option<PathBuf>,
+    /// Serve /metrics (Prometheus text) on the web listener.
+    /// Flag-gated: off unless explicitly enabled.
+    #[serde(default)]
+    pub metrics_enabled: Option<bool>,
 }
 
 fn default_dccprefix() -> char {
