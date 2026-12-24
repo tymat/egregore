@@ -1,0 +1,15 @@
+target
+artifacts
+.git
+.gitmodules
+.env
+.DS_Store
+.claude
+.opencode
+.qwen
+fuzz
+docs
+openspec
+config
+*.md
+docker-compose.yml

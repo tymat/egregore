@@ -233,8 +233,17 @@ mod tests {
         let err = load(&path).unwrap_err();
         assert!(err.to_string().contains("0600"), "got: {err}");
 
-        // 0600 -> loads.
+        // 0600 -> loads — unless we ARE root, in which case the
+        // loader refuses by design (bots never run as root; the
+        // runtime containers use a dedicated user).
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        if nix::unistd::Uid::effective().is_root() {
+            assert!(matches!(load(&path), Err(ConfigError::RootRefused)));
+        } else {
+            assert!(matches!(load(&path), Ok(Role::Leaf(_))));
+        }
+        #[cfg(not(unix))]
         assert!(matches!(load(&path), Ok(Role::Leaf(_))));
 
         // A config without key material is fine at 0644.

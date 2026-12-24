@@ -1,0 +1,29 @@
+# A full hub example: build the release image, persist state and
+# hostkeys under a named volume, expose SSH + the TLS web plane.
+#
+#   docker compose up -d hub
+#   docker compose logs -f hub
+#
+# First start: the state master secret must reach the container —
+# put it in .env (EGREGORE_MASTER_SECRET=...) and a hub config at
+# ./config/hub.json (host paths inside the container are
+# /var/lib/egregore/...). `gen-leaf-config`/`enroll` run via:
+#   docker compose run --rm hub gen-leaf-config --handle leaf1 ...
+
+services:
+  hub:
+    build: .
+    image: egregore:latest
+    restart: unless-stopped
+    environment:
+      EGREGORE_MASTER_SECRET: ${EGREGORE_MASTER_SECRET:?set EGREGORE_MASTER_SECRET in .env}
+    command: ["-c", "/var/lib/egregore/config/hub.json"]
+    volumes:
+      - hub-state:/var/lib/egregore
+      - ./config:/var/lib/egregore/config:ro
+    ports:
+      - "4488:4488" # botnet SSH
+      - "8443:8443" # TLS web plane
+
+volumes:
+  hub-state:
