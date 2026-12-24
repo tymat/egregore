@@ -636,7 +636,9 @@ async fn dispatch(
             }
         }
         "315" => {
-            if let Some(channel) = params.first() {
+            // :server 315 <mynick> <channel> :End of WHO — the
+            // channel is the SECOND param (the first is our nick).
+            if let Some(channel) = params.get(1) {
                 for line in session.who.end_of_who(channel) {
                     let _ = session.scheduler.enqueue(Dest::MODE, &line, now);
                 }

@@ -1530,3 +1530,24 @@ fn netfight_lockdown_after_threshold() {
         "{actions:?}"
     );
 }
+
+#[test]
+fn whox_entries_populate_members_and_bring_up() {
+    let mut engine = Engine::new("me");
+    let entry = egregore_irc::who::WhoEntry {
+        channel: "#lab".to_string(),
+        user: "ident".to_string(),
+        ip: None,
+        host: "pal.host".to_string(),
+        nick: "buddy".to_string(),
+        flags: "H@".to_string(),
+        hops: Some(0),
+    };
+    engine.on_who_entry(&entry);
+    engine.on_who_end("#lab");
+    let runtime = engine.runtime_mut("#lab");
+    assert!(runtime.active);
+    let buddy = runtime.members.get("buddy").cloned().unwrap();
+    assert!(buddy.opped);
+    assert_eq!(buddy.userhost("buddy"), "buddy!ident@pal.host");
+}

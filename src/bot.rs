@@ -195,6 +195,14 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                     apply_action(&nick, action, &handle, &to_hub).await;
                                 }
                             }
+                            // WHOX inventory feeds the engine's member
+                            // map (pre-existing members included).
+                            egregore_irc::client::Event::Who(entry) => {
+                                engine.on_who_entry(&entry);
+                            }
+                            egregore_irc::client::Event::WhoEnd(channel) => {
+                                engine.on_who_end(&channel);
+                            }
                             _ => {}
                         }
                     }
@@ -801,13 +809,13 @@ async fn drive_tandem_session(
                         // Net roster + coordination routing.
                         match &event {
                             LeafTandemEvent::Linked {
-                                hub_nick,
-                                known_bots,
-                                ..
+                                known_bots, ..
                             } => {
+                                // The roster holds IRC bots only — the
+                                // hub itself does not sit on IRC and
+                                // must not take a role slot.
                                 net.clear();
                                 net.push(my_nick.clone());
-                                net.push(hub_nick.clone());
                                 for bot in known_bots {
                                     if !net.iter().any(|n| n.eq_ignore_ascii_case(bot)) {
                                         net.push(bot.clone());

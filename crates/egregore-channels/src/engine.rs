@@ -1770,6 +1770,22 @@ impl Engine {
         self.runtime(channel)
     }
 
+    /// A WHOX entry: member inventory (fills in members that joined
+    /// before us — JOIN tracking alone cannot see them, and `gi`
+    /// verification needs accurate member counts).
+    pub fn on_who_entry(&mut self, entry: &egregore_irc::who::WhoEntry) {
+        let runtime = self.runtime(&entry.channel);
+        let member = runtime.members.entry(entry.nick.clone()).or_default();
+        member.user = entry.user.clone();
+        member.host = entry.host.clone();
+        member.opped = entry.flags.contains('@');
+    }
+
+    /// End of WHO: the channel finished bringing up.
+    pub fn on_who_end(&mut self, channel: &str) {
+        self.runtime(channel).active = true;
+    }
+
     /// Feed one parsed IRC line; routes membership/mode/message
     /// events into the engine. Unknown shapes are ignored (never a
     /// panic).

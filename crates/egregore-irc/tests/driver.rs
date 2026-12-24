@@ -189,6 +189,12 @@ async fn whox_enumeration_on_join() {
     ircd.push(":s 354 whobot #big ident 198.51.100.7 host.example member H@ 1");
     ircd.push(":s 315 whobot #big :End of WHO");
     let events = until(&mut client, |e| matches!(e, Event::WhoEnd(_))).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::WhoEnd(c) if c == "#big")),
+        "WhoEnd must carry the channel, not our nick: {events:?}"
+    );
     let entry = events
         .iter()
         .find_map(|e| match e {
