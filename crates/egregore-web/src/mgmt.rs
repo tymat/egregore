@@ -1313,6 +1313,222 @@ pub async fn fleet_command(
 }
 
 // ---------------------------------------------------------------------
+// Fleet updates (§14)
+// ---------------------------------------------------------------------
+
+/// A decoded deploy job for the hub engine channel.
+#[derive(Debug, Clone)]
+pub struct DeployJob {
+    pub artifact: Vec<u8>,
+    pub sig: String,
+    pub version: String,
+    pub force: bool,
+    pub target: String,
+}
+
+/// A bare fleet target (rollback).
+#[derive(serde::Deserialize)]
+pub struct FleetTarget {
+    pub target: String,
+}
+
+/// One deploy request from the web surface (the hub engine verifies
+/// against the pinned release key, stores, and offers).
+#[derive(Debug, serde::Deserialize)]
+pub struct DeployRequest {
+    /// Artifact bytes (base64).
+    pub artifact_b64: String,
+    /// Detached Ed25519 signature (hex).
+    pub sig: String,
+    /// Artifact version string (numeric = buildts).
+    pub version: String,
+    /// Re-offer even when a bot's buildts is not older.
+    #[serde(default)]
+    pub force: bool,
+    /// Bot nick or `*` for every eligible linked bot.
+    #[serde(default = "default_deploy_target")]
+    pub target: String,
+}
+
+fn default_deploy_target() -> String {
+    "*".to_string()
+}
+
+fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
+    // Standard alphabet, padded.
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::new();
+    for byte in text.bytes() {
+        if byte == b'=' || byte == b'\n' || byte == b'\r' {
+            continue;
+        }
+        let value = TABLE
+            .iter()
+            .position(|c| *c == byte)
+            .ok_or_else(|| "artifact_b64 is not valid base64".to_string())?;
+        acc = (acc << 6) | u32::try_from(value).unwrap_or(0);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).unwrap_or(0));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn fleet_deploy(
+    State(state): State<SharedWeb>,
+    headers: HeaderMap,
+    Json(request): Json<DeployRequest>,
+) -> Response {
+    let caller = caller(&state, &headers).await;
+    let Some(caller) = caller else {
+        return refuse(&state, None, "fleet deploy").await;
+    };
+    if !require(caller.flags, Flags::ADMIN | Flags::OWNER | Flags::MASTER) {
+        return refuse(&state, Some(&caller), "fleet deploy").await;
+    }
+    let artifact = match b64_decode(&request.artifact_b64) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": err})),
+            )
+                .into_response()
+        }
+    };
+    if artifact.is_empty() || request.sig.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "artifact and sig are both required"
+            })),
+        )
+            .into_response();
+    }
+    let artifact_len = artifact.len();
+    let sent = state
+        .deploy
+        .send(DeployJob {
+            artifact,
+            sig: request.sig.trim().to_string(),
+            version: request.version.clone(),
+            force: request.force,
+            target: request.target.clone(),
+        })
+        .await
+        .is_ok();
+    audit(
+        &state,
+        "fleet-deploy",
+        &format!("{}→{}", request.version, request.target),
+        &caller.email,
+    )
+    .await;
+    Json(serde_json::json!({
+        "ok": sent,
+        "version": request.version,
+        "target": request.target,
+        "force": request.force,
+        "artifact_bytes": artifact_len,
+        "note": "verification happens hub-side against the pinned release key; watch the console for results"
+    }))
+    .into_response()
+}
+
+pub async fn fleet_rollback(
+    State(state): State<SharedWeb>,
+    headers: HeaderMap,
+    Json(request): Json<FleetTarget>,
+) -> Response {
+    let caller = caller(&state, &headers).await;
+    let Some(caller) = caller else {
+        return refuse(&state, None, "fleet rollback").await;
+    };
+    if !require(caller.flags, Flags::ADMIN | Flags::OWNER | Flags::MASTER) {
+        return refuse(&state, Some(&caller), "fleet rollback").await;
+    }
+    // Fleet rollback rides the rc channel (`rollback` command).
+    let Ok(target) = fleet::parse_target(&request.target) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "bad target"})),
+        )
+            .into_response();
+    };
+    let snapshot = state.actor.snapshot();
+    let linked: std::collections::HashSet<String> =
+        state.netview.lock().await.keys().cloned().collect();
+    let bots = fleet::resolve_target(&snapshot, &target, &linked);
+    if bots.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"ok": false, "error": "target resolves to no linked bot"})),
+        )
+            .into_response();
+    }
+    let origin = format!("web:{}", caller.handle);
+    let mut sent: u64 = 0;
+    for bot in &bots {
+        let frame = egregore_botnet::codec::Frame::from_args(
+            "rc",
+            vec![
+                format!("{origin}@hub"),
+                format!("cmd@{bot}"),
+                "rollback".to_string(),
+            ],
+        );
+        if state.tandem.send_to(bot, frame).await.is_ok() {
+            sent = sent.saturating_add(1);
+        }
+    }
+    audit(&state, "fleet-rollback", &request.target, &caller.email).await;
+    Json(serde_json::json!({"ok": true, "sent": sent, "bots": bots})).into_response()
+}
+
+/// The version matrix: bot × version × buildts × rtt (partial
+/// deployments visible).
+pub async fn fleet_versions(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    let caller = caller(&state, &headers).await;
+    let Some(caller) = caller else {
+        return refuse(&state, None, "fleet versions").await;
+    };
+    if !require(caller.flags, GLOBAL_MANAGER) {
+        return refuse(&state, Some(&caller), "fleet versions").await;
+    }
+    let view = state.netview.lock().await;
+    let mut rows: Vec<serde_json::Value> = view
+        .iter()
+        .map(|(nick, live)| {
+            // version strings are "{buildts}/{commit}".
+            let (buildts, commit) = live
+                .version
+                .split_once('/')
+                .map(|(b, c)| (b.to_string(), c.to_string()))
+                .unwrap_or((live.version.clone(), "?".to_string()));
+            serde_json::json!({
+                "bot": nick,
+                "buildts": buildts,
+                "commit": commit,
+                "version": live.version,
+                "rtt_ms": live.rtt_ms,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.get("bot")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("bot").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    Json(serde_json::json!({"ok": true, "bots": rows, "linked": rows.len()})).into_response()
+}
+
+// ---------------------------------------------------------------------
 // Enrollment wizard
 // ---------------------------------------------------------------------
 

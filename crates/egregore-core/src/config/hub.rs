@@ -122,6 +122,13 @@ pub struct HubConfig {
     pub web_tls: Option<WebTls>,
     #[serde(default)]
     pub state: StateConfig,
+    /// Fleet updates (§14): the pinned Ed25519 release verifying key
+    /// (64 hex chars). Uploads that fail verification are rejected.
+    #[serde(default)]
+    pub release_key: Option<String>,
+    /// Where verified artifacts live (default: <state dir>/artifacts).
+    #[serde(default)]
+    pub artifacts_dir: Option<PathBuf>,
 }
 
 fn default_dccprefix() -> char {

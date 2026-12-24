@@ -201,8 +201,8 @@ mod tests {
             Err(UpdateError::SignatureMismatch)
         );
         // A different key rejects the valid signature too.
-        let other = ReleaseKey::from_hex(&ReleaseSigner::from_bytes(&[9u8; 32]).verifying_hex())
-            .unwrap();
+        let other =
+            ReleaseKey::from_hex(&ReleaseSigner::from_bytes(&[9u8; 32]).verifying_hex()).unwrap();
         assert_eq!(
             other.verify(artifact, &sig),
             Err(UpdateError::SignatureMismatch)
@@ -221,7 +221,11 @@ mod tests {
         let path = dir.path().join("egregore-aarch64-linux-0.2.0");
         let artifact = b"binary-ish";
         std::fs::write(&path, artifact).unwrap();
-        std::fs::write(path.with_file_name("egregore-aarch64-linux-0.2.0.sig"), signer.sign(artifact)).unwrap();
+        std::fs::write(
+            path.with_file_name("egregore-aarch64-linux-0.2.0.sig"),
+            signer.sign(artifact),
+        )
+        .unwrap();
         let id = verify_artifact_files(&path, &key).unwrap();
         assert_eq!(id.version, "0.2.0");
         // Tamper the binary: rejected.

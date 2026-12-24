@@ -79,6 +79,11 @@ pub struct LeafConfig {
     pub handle: Option<String>,
     /// Ordered hub failover list; must be non-empty.
     pub hubs: Vec<HubRef>,
+    /// Fleet updates (§14): the pinned Ed25519 release verifying key
+    /// (64 hex chars). Artifacts failing verification are discarded
+    /// with the running version untouched.
+    #[serde(default)]
+    pub release_key: Option<String>,
     /// Bots to launch; must be non-empty with unique nicks.
     pub bots: Vec<BotEntry>,
 }

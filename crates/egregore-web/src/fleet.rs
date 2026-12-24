@@ -7,8 +7,8 @@ use egregore_store::doc::StateDocument;
 use egregore_store::users;
 
 /// Commands that must never run fleet-wide without explicit opt-in.
-pub const DANGEROUS: [&str; 8] = [
-    "die", "restart", "suicide", "kill", "shutdown", "rehash", "jump", "update",
+pub const DANGEROUS: [&str; 9] = [
+    "die", "restart", "suicide", "kill", "shutdown", "rehash", "jump", "update", "rollback",
 ];
 
 /// Whether an opt-in is required for this command word.

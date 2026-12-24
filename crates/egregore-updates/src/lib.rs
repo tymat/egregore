@@ -17,3 +17,4 @@
 
 pub mod artifact;
 pub mod install;
+pub mod wire;

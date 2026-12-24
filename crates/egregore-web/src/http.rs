@@ -41,6 +41,9 @@ pub struct WebState {
     pub tandem: egregore_botnet::hub::TandemHubSender,
     /// WebSocket console clients.
     pub console: Arc<Mutex<crate::mgmt::ConsoleHub>>,
+    /// Fleet deploy requests → the hub replication engine
+    /// (verified + offered over the update subsystem).
+    pub deploy: tokio::sync::mpsc::Sender<crate::mgmt::DeployJob>,
     /// Hub-side facts for the enrollment wizard.
     pub authorized_keys_path: PathBuf,
     pub hostkey_path: PathBuf,
@@ -116,6 +119,9 @@ pub fn router(state: SharedWeb) -> Router {
         .route("/api/v1/audit", get(crate::mgmt::audit_list))
         .route("/api/v1/bots", get(crate::mgmt::bots_view))
         .route("/api/v1/fleet", post(crate::mgmt::fleet_command))
+        .route("/api/v1/fleet/deploy", post(crate::mgmt::fleet_deploy))
+        .route("/api/v1/fleet/rollback", post(crate::mgmt::fleet_rollback))
+        .route("/api/v1/fleet/versions", get(crate::mgmt::fleet_versions))
         .route("/api/v1/enroll", post(crate::mgmt::enroll_wizard))
         .route("/metrics", get(crate::mgmt::metrics))
         .route("/console", get(crate::mgmt::console))

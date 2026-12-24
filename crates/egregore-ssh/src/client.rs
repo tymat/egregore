@@ -69,7 +69,7 @@ pub struct HubConnection {
     handle: client::Handle<PinHandler>,
     tandem: Option<russh::Channel<russh::client::Msg>>,
     sync: Option<russh::Channel<russh::client::Msg>>,
-    pub update: russh::Channel<russh::client::Msg>,
+    update: Option<russh::Channel<russh::client::Msg>>,
 }
 
 impl std::fmt::Debug for HubConnection {
@@ -100,6 +100,12 @@ impl HubConnection {
     /// as a stream). Only available once per connection.
     pub fn take_sync(&mut self) -> Option<russh::Channel<russh::client::Msg>> {
         self.sync.take()
+    }
+
+    /// Take the update channel out (the fleet-update receiver
+    /// consumes it as a stream). Only available once per connection.
+    pub fn take_update(&mut self) -> Option<russh::Channel<russh::client::Msg>> {
+        self.update.take()
     }
 
     /// Send raw bytes on the tandem control channel (tests and
@@ -240,7 +246,7 @@ pub async fn connect_hub(
         handle,
         tandem: Some(channels.remove(0)),
         sync: Some(channels.remove(0)),
-        update: channels.remove(0),
+        update: Some(channels.remove(0)),
     })
 }
 

@@ -401,11 +401,7 @@ impl Cloak {
                         } else {
                             mp.checked_sub(9)?
                         };
-                        let year = if month <= 2 {
-                            y.checked_add(1)?
-                        } else {
-                            y
-                        };
+                        let year = if month <= 2 { y.checked_add(1)? } else { y };
                         Some(format!("{year}-{month:02}-{d:02} {h:02}:{m:02}:{s:02}"))
                     })
                     .unwrap_or_else(|| "sometime".to_string()),

@@ -90,6 +90,8 @@ enum Command {
         #[arg(long)]
         authorize: bool,
     },
+    /// Restore the retained previous binary (fleet updates §14).
+    Rollback,
     /// Run on the hub: decrypt the state file to JSON (requires the
     /// master secret; prompted for if not in the environment).
     ExportState {
@@ -159,6 +161,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 keydir,
                 *authorize,
             );
+        }
+        Some(Command::Rollback) => {
+            return cmd_rollback();
         }
         Some(Command::ExportState { out }) => {
             let config_path = cli.config.clone().ok_or_else(|| {
@@ -342,6 +347,24 @@ fn cmd_enroll(
          validate it"
     );
     Ok(())
+}
+
+/// `egregore rollback`: restore the retained previous binary
+/// (`<exe>.old` written by a fleet update install).
+fn cmd_rollback() -> Result<(), Box<dyn std::error::Error>> {
+    let exe = egregore_updates::install::current_exe()
+        .map_err(|err| format!("cannot locate the running executable: {err}"))?;
+    match egregore_updates::install::rollback(&exe) {
+        Ok(()) => {
+            println!(
+                "egregore: rolled back `{}` — restart the process to \
+                 run the previous version",
+                exe.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(format!("rollback failed: {err}").into()),
+    }
 }
 
 /// `egregore -c <hub> gen-leaf-config`: complete leaf config with the

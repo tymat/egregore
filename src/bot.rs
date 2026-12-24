@@ -32,10 +32,15 @@ use egregore_store::{actor as state_actor, crypto as store_crypto, persist as st
 
 use crate::launcher::wait_for_signal;
 
-/// Tandem version stamp: (buildts, commit). Real build metadata
-/// arrives with the observability change; `0/dev` marks local builds.
+/// Tandem version stamp: (buildts, commit). Build tooling injects
+/// `EGREGORE_BUILDTS`/`EGREGORE_COMMIT` (numeric buildts versions
+/// drive update offers); local builds fall back to `0/dev`.
 fn version_stamp() -> (u64, String) {
-    (0, "dev".to_string())
+    let buildts = option_env!("EGREGORE_BUILDTS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let commit = option_env!("EGREGORE_COMMIT").unwrap_or("dev");
+    (buildts, commit.to_string())
 }
 
 // ---------------------------------------------------------------------
@@ -91,6 +96,14 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         from_hub: from_hub_tx,
     };
 
+    // Fleet updates (§14): the pinned release verifying key, when
+    // configured — artifacts failing verification are discarded with
+    // the running version untouched.
+    let release_key = cfg
+        .release_key
+        .as_deref()
+        .and_then(egregore_updates::artifact::ReleaseKey::from_hex);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let transport = tokio::spawn(leaf_transport_loop(
         hubs,
@@ -100,6 +113,7 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         Arc::clone(&replica),
         shutdown_rx,
         bridge,
+        release_key,
     ));
 
     // IRC runtime (add-irc-client): the bot's server pool (per-bot
@@ -543,6 +557,7 @@ enum RcCommand {
     Say(String),
     Away(String),
     Back,
+    Rollback,
     Unknown(String),
 }
 
@@ -568,6 +583,7 @@ fn parse_rc(text: &str) -> RcCommand {
         "status" => RcCommand::Status,
         "away" => RcCommand::Away(rest.join(" ")),
         "back" => RcCommand::Back,
+        "rollback" => RcCommand::Rollback,
         "say" => RcCommand::Say(rest.join(" ")),
         other if !other.is_empty() => RcCommand::Unknown(other.to_string()),
         _ => RcCommand::Unknown(String::new()),
@@ -694,6 +710,35 @@ async fn execute_rc(
             ));
             let _ = to_hub.send(reply(format!("{nick}: away set"))).await;
         }
+        RcCommand::Rollback => {
+            // Fleet rollback (§14): restore the retained previous
+            // binary and restart into it.
+            let _ = to_hub.send(reply(format!("{nick}: rolling back"))).await;
+            match egregore_updates::install::current_exe() {
+                Ok(exe) => match egregore_updates::install::rollback(&exe) {
+                    Ok(()) => {
+                        eprintln!("egregore: irc `{nick}` rc rollback — restarting");
+                        let _ = to_hub
+                            .send(reply(format!("{nick}: rollback done, restarting")))
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if let Err(err) = egregore_updates::install::re_exec() {
+                            eprintln!("egregore: rollback re-exec failed: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        let _ = to_hub
+                            .send(reply(format!("{nick}: rollback failed — {err}")))
+                            .await;
+                    }
+                },
+                Err(err) => {
+                    let _ = to_hub
+                        .send(reply(format!("{nick}: cannot locate executable — {err}")))
+                        .await;
+                }
+            }
+        }
         RcCommand::Back => {
             let line = match cloak {
                 Some(cloak) => cloak.clear_console_away(),
@@ -757,6 +802,7 @@ async fn leaf_transport_loop(
     replica: Arc<ArcSwap<StateDocument>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut bridge: LeafBridge,
+    release_key: Option<egregore_updates::artifact::ReleaseKey>,
 ) {
     if hubs.is_empty() {
         report_leaf_event(&LeafEvent::ConnectFailed {
@@ -790,16 +836,19 @@ async fn leaf_transport_loop(
                     ],
                 });
                 let sync_channel = connection.take_sync();
+                let update_channel = connection.take_update();
                 match connection.take_tandem() {
                     Some(channel) => {
                         drive_tandem_session(
                             channel,
                             sync_channel,
+                            update_channel,
                             &connection,
                             identity.clone(),
                             Arc::clone(&replica),
                             &mut shutdown,
                             &mut bridge,
+                            release_key.clone(),
                         )
                         .await;
                     }
@@ -832,11 +881,13 @@ async fn leaf_transport_loop(
 async fn drive_tandem_session(
     tandem: egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>,
     sync_channel: Option<egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>>,
+    update_channel: Option<egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>>,
     connection: &client::HubConnection,
     identity: LeafIdentity,
     replica: Arc<ArcSwap<StateDocument>>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     bridge: &mut LeafBridge,
+    release_key: Option<egregore_updates::artifact::ReleaseKey>,
 ) {
     let my_nick = identity.nick.clone();
     let mut session =
@@ -864,6 +915,28 @@ async fn drive_tandem_session(
             }
         }
     });
+    // Fleet-update stream reader: raw bytes from the update
+    // subsystem, assembled into one framed transfer.
+    let (update_tx, mut update_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let update_reader = tokio::spawn(async move {
+        if let Some(update) = update_channel {
+            use tokio::io::AsyncReadExt;
+            let mut stream = update.into_stream();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let bytes = chunk.get(..n).unwrap_or(&[]).to_vec();
+                        if update_tx.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut update_assembler = egregore_updates::wire::UpdateAssembler::new();
     let mut assembler = SyncAssembler::new();
     // Full-sync completion is two signals arriving in any order: the
     // in-stream sentinel (all sync bytes delivered — per-channel
@@ -885,6 +958,7 @@ async fn drive_tandem_session(
                 session.stop().await;
                 connection.disconnect("leaf stopping").await;
                 sync_reader.abort();
+                update_reader.abort();
                 return;
             }
             _ = tokio::time::sleep(server::KEEPALIVE_INTERVAL) => {
@@ -906,6 +980,30 @@ async fn drive_tandem_session(
             frame = bridge.to_hub.recv() => {
                 if let Some(frame) = frame {
                     let _ = session.outbound.send(frame).await;
+                }
+            }
+            bytes = update_rx.recv() => {
+                if let Some(bytes) = bytes {
+                    match update_assembler.feed(&bytes) {
+                        Ok(true) => {
+                            if let Some((sig, artifact)) = update_assembler.take() {
+                                handle_fleet_update(
+                                    &session, &release_key, &sig, &artifact,
+                                )
+                                .await;
+                                // A successful install re-execs; a
+                                // rejection keeps this session alive.
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "egregore: hub `{hub_name}` update stream \
+                                 desynced: {err} (transfer aborted, \
+                                 session kept)"
+                            );
+                        }
+                    }
                 }
             }
             bytes = sync_rx.recv() => {
@@ -1003,6 +1101,73 @@ async fn drive_tandem_session(
     }
     session.stop().await;
     sync_reader.abort();
+    update_reader.abort();
+}
+
+/// One complete framed transfer arrived: verify against the pinned
+/// release key, atomically install, report, and re-exec. Any failure
+/// leaves the running version in place.
+async fn handle_fleet_update(
+    session: &egregore_botnet::leaf::LeafSession,
+    release_key: &Option<egregore_updates::artifact::ReleaseKey>,
+    sig: &str,
+    artifact: &[u8],
+) {
+    let report = |text: String| {
+        let frame = Frame::new("c", &[&format!("update: {text}")]);
+        let outbound = session.outbound.clone();
+        async move {
+            let _ = outbound.send(frame).await;
+        }
+    };
+    let Some(key) = release_key else {
+        eprintln!(
+            "egregore: UPDATE rejected — no release key pinned in \
+             this leaf config ({} bytes discarded)",
+            artifact.len()
+        );
+        report("rejected — leaf has no pinned release key".to_string()).await;
+        return;
+    };
+    if let Err(err) = key.verify(artifact, sig) {
+        eprintln!(
+            "egregore: SECURITY: UPDATE rejected — signature \
+             verification failed ({err}); running version untouched"
+        );
+        report(format!("rejected — {err}")).await;
+        return;
+    }
+    eprintln!(
+        "egregore: UPDATE verified ({} bytes) — installing",
+        artifact.len()
+    );
+    report("verified — installing".to_string()).await;
+    match egregore_updates::install::current_exe() {
+        Ok(exe) => match egregore_updates::install::install_atomic(&exe, artifact) {
+            Ok(()) => {
+                eprintln!("egregore: UPDATE installed — restarting");
+                report("installed — restarting".to_string()).await;
+                // Give the report a beat to flush, then replace the
+                // process (reconnect + full state re-derivation
+                // follow).
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Err(err) = egregore_updates::install::re_exec() {
+                    eprintln!("egregore: UPDATE re-exec failed: {err}");
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "egregore: UPDATE install failed ({err}) — \
+                     previous binary restored"
+                );
+                report(format!("install failed — {err}")).await;
+            }
+        },
+        Err(err) => {
+            eprintln!("egregore: UPDATE cannot locate own executable: {err}");
+            report(format!("cannot locate executable — {err}")).await;
+        }
+    }
 }
 
 /// Both sync-completion signals arrived: validate, swap the replica,
@@ -1245,6 +1410,10 @@ impl LinkWriter for SshLinkWriter {
 struct SyncEngine {
     /// Sync-subsystem writers by nick.
     writers: HashMap<String, Arc<ChannelWriter>>,
+    /// Update-subsystem writers by nick (fleet deploys).
+    update_writers: HashMap<String, Arc<ChannelWriter>>,
+    /// Reported buildts per bot (deploy version comparison).
+    bot_buildts: HashMap<String, u64>,
     /// Nicks that completed the tandem handshake.
     linked: HashSet<String>,
     /// Mid-resync leaves: a journal is present until the readiness
@@ -1256,6 +1425,8 @@ impl SyncEngine {
     fn new() -> Self {
         Self {
             writers: HashMap::new(),
+            update_writers: HashMap::new(),
+            bot_buildts: HashMap::new(),
             linked: HashSet::new(),
             syncing: HashMap::new(),
         }
@@ -1263,6 +1434,8 @@ impl SyncEngine {
 
     fn forget(&mut self, nick: &str) {
         self.writers.remove(nick);
+        self.update_writers.remove(nick);
+        self.bot_buildts.remove(nick);
         self.linked.remove(nick);
         self.syncing.remove(nick);
     }
@@ -1345,6 +1518,18 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     }
 
     let (deltas_tx, deltas_rx) = tokio::sync::mpsc::channel::<ShareDelta>(256);
+    let (deploy_tx, deploy_rx) = tokio::sync::mpsc::channel::<egregore_web::mgmt::DeployJob>(16);
+    let release_key = cfg
+        .release_key
+        .as_deref()
+        .and_then(egregore_updates::artifact::ReleaseKey::from_hex);
+    if cfg.release_key.is_some() && release_key.is_none() {
+        eprintln!("egregore: WARNING: hub release_key is set but malformed");
+    }
+    let artifacts_dir = cfg
+        .artifacts_dir
+        .clone()
+        .unwrap_or_else(|| state_dir.join("artifacts"));
     let actor = Arc::new(state_actor::run_actor(
         document,
         cfg.state.path.clone(),
@@ -1399,6 +1584,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
             irc_auth: tokio::sync::Mutex::new(egregore_web::irc_auth::IrcAuth::new()),
             netview: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             tandem: sender.clone(),
+            deploy: deploy_tx.clone(),
             console: std::sync::Arc::new(tokio::sync::Mutex::new(
                 egregore_web::mgmt::ConsoleHub::new(),
             )),
@@ -1594,7 +1780,8 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     });
 
     // The replication engine: one task owning link routing, the sync
-    // lifecycle, delta fanout with journals, and delegated mutations.
+    // lifecycle, delta fanout with journals, delegated mutations,
+    // and fleet deploys.
     let engine = tokio::spawn(replication_engine(
         Arc::clone(&actor),
         attach,
@@ -1602,6 +1789,9 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         links_rx,
         engine_rx,
         deltas_rx,
+        deploy_rx,
+        release_key,
+        artifacts_dir,
         shutdown_tx.subscribe(),
     ));
 
@@ -1634,6 +1824,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
 /// The replication engine task (hub side): routes subsystem links,
 /// runs the full-sync lifecycle, fans deltas out with per-leaf replay
 /// journals, and accepts delegated leaf mutations.
+#[allow(clippy::too_many_arguments)]
 async fn replication_engine(
     actor: Arc<state_actor::StateActor>,
     attach: tokio::sync::mpsc::Sender<Link>,
@@ -1641,6 +1832,9 @@ async fn replication_engine(
     mut links_rx: tokio::sync::mpsc::Receiver<server::SubsystemLink>,
     mut engine_rx: tokio::sync::mpsc::Receiver<HubTandemEvent>,
     mut deltas_rx: tokio::sync::mpsc::Receiver<ShareDelta>,
+    mut deploy_rx: tokio::sync::mpsc::Receiver<egregore_web::mgmt::DeployJob>,
+    release_key: Option<egregore_updates::artifact::ReleaseKey>,
+    artifacts_dir: PathBuf,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut engine = SyncEngine::new();
@@ -1690,13 +1884,23 @@ async fn replication_engine(
                             maybe_start_full_sync(&mut engine, &actor, &sender, &nick).await;
                         }
                     }
+                    server::SUBSYSTEM_UPDATE => {
+                        if let Some(nick) = nick_from_user(&link.user) {
+                            engine
+                                .update_writers
+                                .insert(nick.to_string(), link.writer);
+                        }
+                    }
                     _ => {}
                 }
             }
             event = engine_rx.recv() => {
                 let Some(event) = event else { continue };
                 match event {
-                    HubTandemEvent::BotUp { nick, .. } => {
+                    HubTandemEvent::BotUp { nick, version } => {
+                        if let Some((buildts, ..)) = version {
+                            engine.bot_buildts.insert(nick.clone(), buildts);
+                        }
                         engine.linked.insert(nick.clone());
                         maybe_start_full_sync(&mut engine, &actor, &sender, &nick).await;
                     }
@@ -1723,6 +1927,13 @@ async fn replication_engine(
             delta = deltas_rx.recv() => {
                 let Some(delta) = delta else { break };
                 fan_out_delta(&mut engine, &sender, delta).await;
+            }
+            deploy = deploy_rx.recv() => {
+                let Some(deploy) = deploy else { continue };
+                handle_deploy(
+                    &actor, &sender, &mut engine, &release_key, &artifacts_dir, deploy,
+                )
+                .await;
             }
             else => break,
         }
@@ -1841,6 +2052,100 @@ async fn handle_deflag(
             .await;
         maybe_start_full_sync(engine, actor, sender, nick).await;
     }
+}
+
+/// One web-initiated deploy: verify the artifact against the hub's
+/// pinned release key (rejection aborts with nothing stored), store
+/// it in the artifacts dir, and offer the framed transfer to every
+/// eligible linked bot (update-hub flag + buildts comparison, or
+/// force). Results go to the partyline console.
+async fn handle_deploy(
+    actor: &Arc<state_actor::StateActor>,
+    sender: &TandemHubSender,
+    engine: &mut SyncEngine,
+    release_key: &Option<egregore_updates::artifact::ReleaseKey>,
+    artifacts_dir: &std::path::Path,
+    deploy: egregore_web::mgmt::DeployJob,
+) {
+    let Some(key) = release_key else {
+        eprintln!(
+            "egregore: DEPLOY rejected — hub config has no release_key \
+             pinned; cannot verify artifacts"
+        );
+        return;
+    };
+    if let Err(err) = key.verify(&deploy.artifact, &deploy.sig) {
+        eprintln!(
+            "egregore: SECURITY: DEPLOY rejected — artifact \
+             verification failed ({err})"
+        );
+        return;
+    }
+    // Store the verified pair (best effort; deploys work without it).
+    let file_name = format!("egregore-target-{}", deploy.version);
+    if std::fs::create_dir_all(artifacts_dir).is_ok() {
+        let _ = std::fs::write(artifacts_dir.join(&file_name), &deploy.artifact);
+        let _ = std::fs::write(
+            artifacts_dir.join(format!("{file_name}.sig")),
+            deploy.sig.trim(),
+        );
+    }
+    // Frame the transfer once.
+    let Ok(wire) = egregore_updates::wire::frame(&deploy.sig, &deploy.artifact) else {
+        eprintln!("egregore: DEPLOY framing failed (oversized artifact)");
+        return;
+    };
+    // Eligible bots: linked + update-writer + update-hub flag.
+    let snapshot = actor.snapshot();
+    let candidates: Vec<String> = if deploy.target == "*" {
+        engine.linked.iter().cloned().collect()
+    } else {
+        vec![deploy.target.clone()]
+    };
+    let mut offered = 0u32;
+    let mut skipped = 0u32;
+    for nick in &candidates {
+        let update_hub = snapshot
+            .user(nick)
+            .map(|record| record.bot && record.flags & egregore_store::doc::Flags::UPDATEHUB != 0)
+            .unwrap_or(false);
+        let bot_buildts = engine.bot_buildts.get(nick).copied().unwrap_or(0);
+        let eligible = egregore_updates::wire::should_offer(
+            update_hub,
+            bot_buildts,
+            &deploy.version,
+            deploy.force,
+        );
+        match engine.update_writers.get(nick) {
+            Some(writer) if eligible => match writer.write(&wire).await {
+                Ok(()) => {
+                    offered = offered.saturating_add(1);
+                    eprintln!(
+                        "egregore: DEPLOY {} ({} bytes) → `{nick}`",
+                        deploy.version,
+                        deploy.artifact.len()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("egregore: DEPLOY to `{nick}` failed: {err}");
+                }
+            },
+            Some(_) => {
+                skipped = skipped.saturating_add(1);
+            }
+            None => {
+                eprintln!(
+                    "egregore: DEPLOY skipped `{nick}` — no update \
+                     subsystem channel"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "egregore: DEPLOY {} complete — offered {offered}, \
+         skipped-by-policy {skipped}",
+        deploy.version
+    );
 }
 
 /// Start a full sync for `nick` when both its sync writer and its

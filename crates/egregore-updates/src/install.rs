@@ -173,7 +173,9 @@ mod tests {
         std::fs::write(&exe, b"old binary v1").unwrap();
         // Pre-create the temp path as a DIRECTORY: the File::create
         // inside install fails → the old binary must be restored.
-        let tmp = dir.path().join(format!(".egregore-test.new-{}", std::process::id()));
+        let tmp = dir
+            .path()
+            .join(format!(".egregore-test.new-{}", std::process::id()));
         std::fs::create_dir(&tmp).unwrap();
         let result = install_atomic(&exe, b"new bytes");
         assert!(matches!(result, Err(InstallError::Io(_))), "{result:?}");

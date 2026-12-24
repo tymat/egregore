@@ -16,6 +16,7 @@ egregore-channels = { path = "crates/egregore-channels" }
 egregore-irc = { path = "crates/egregore-irc" }
 egregore-core = { path = "crates/egregore-core" }
 egregore-ssh = { path = "crates/egregore-ssh" }
+egregore-updates = { path = "crates/egregore-updates" }
 egregore-store = { path = "crates/egregore-store" }
 egregore-web = { path = "crates/egregore-web" }
 arc-swap = "1"

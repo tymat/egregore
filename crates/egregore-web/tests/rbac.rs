@@ -136,6 +136,7 @@ async fn harness() -> Harness {
         irc_auth: tokio::sync::Mutex::new(egregore_web::irc_auth::IrcAuth::new()),
         netview: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         tandem: hub.sender(),
+        deploy: tokio::sync::mpsc::channel(1).0,
         console: Arc::new(tokio::sync::Mutex::new(
             egregore_web::mgmt::ConsoleHub::new(),
         )),
