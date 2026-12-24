@@ -1,0 +1,26 @@
+# CI gate (openspec change `add-reliability-rules`): fmt + clippy +
+# tests on every PR and push. The no-panic family is denied by the
+# workspace lint config (Cargo.toml [workspace.lints.clippy]); tests
+# are exempt per-crate via cfg_attr headers.
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Toolchain components
+        run: rustup component add clippy rustfmt
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (workspace lints deny the panic family)
+        run: cargo clippy --workspace --all-targets
+      - name: Tests
+        run: cargo test --workspace
