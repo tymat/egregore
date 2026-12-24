@@ -156,6 +156,9 @@ pub struct Engine {
     last_rebalance: Option<Instant>,
     /// Keys relayed via `gi K` for pending re-entries.
     join_keys: HashMap<String, String>,
+    /// Netfight counters per channel (count, window anchor) — the
+    /// sweep evaluates once a minute (wraith `fighting`).
+    fights: HashMap<String, (u32, Instant)>,
 }
 
 impl Engine {
@@ -178,6 +181,7 @@ impl Engine {
             roles: crate::coordination::RoleTable::default(),
             last_rebalance: None,
             join_keys: HashMap::new(),
+            fights: HashMap::new(),
         }
     }
 
@@ -508,6 +512,10 @@ impl Engine {
         }
         // Mass-deop/mass-op takeover detection (≥3 within 10s).
         actions.extend(self.check_mass_events(channel, source, modestring, args, policy, now));
+        // Netfight accounting: +o/-o/+b/-b/+e/-e/+I/-I affecting
+        // non-bots increment the per-channel fight counter (wraith
+        // `chan->channel.fighting`).
+        actions.extend(self.count_fights(channel, modestring, args, doc));
         // Desync: a mode change from someone who is not opped (and
         // not the server) means a desync or a fake op — kick the
         // source unless the channel runs +nodesynch (services
@@ -624,7 +632,11 @@ impl Engine {
                 'l' if adding => {
                     param_idx = param_idx.saturating_add(1);
                 }
-                'k' | 'e' | 'I' if adding => {
+                'k' if adding => {
+                    param_idx = param_idx.saturating_add(1);
+                }
+                'e' | 'I' => {
+                    // +e/+I and -e/-I all carry mask params.
                     param_idx = param_idx.saturating_add(1);
                 }
                 _ => {}
@@ -727,6 +739,39 @@ impl Engine {
         let is_bot = record.bot;
         let bitch = policy.chanflags & ChanFlags::BITCH != 0;
         let botbitch = policy.chanflags & ChanFlags::BOTBITCH != 0;
+        // Manual-op discipline on +protect (strict) channels: the
+        // manual-op rules apply to everyone with no exemptions —
+        // including owners — except fleet bots (wraith manop /
+        // no-exemption rule). A warned deop instead of the randomized
+        // bitch response. Ops from non-members (services, the
+        // server) are left alone.
+        let manual = {
+            let runtime = self.runtime(channel);
+            !source.is_empty() && runtime.members.contains_key(source)
+        };
+        let strict = policy.chanflags & ChanFlags::PROTECT != 0;
+        if strict && manual && !is_bot {
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("MODE {channel} -o {target}"),
+            });
+            let warn = policy
+                .settings
+                .get("manop-warn")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            if warn {
+                actions.push(Action::Send {
+                    dest: "SERVER",
+                    line: format!("NOTICE {target} :manual ops are not permitted on {channel}"),
+                });
+            }
+            actions.push(Action::Log(format!(
+                "{channel}: manual op of {target} by {source} — strict channel, \
+                 deopped (no exemptions)"
+            )));
+            return actions;
+        }
         let deoppable = !has_op_access || (botbitch && !is_bot);
         if (bitch && !has_op_access) || (botbitch && !is_bot) || deoppable {
             actions.push(self.bitch_response(channel, source, target));
@@ -1031,8 +1076,36 @@ impl Engine {
         }
         let keys: Vec<String> = self.channels.keys().cloned().collect();
         for key in keys {
-            if Self::policy(doc, &key).is_none() {
+            let Some(policy) = Self::policy(doc, &key) else {
                 continue;
+            };
+            // Netfight window (once per minute, wraith
+            // check_netfight): past the threshold on a +protect
+            // channel, do_protect locks down via the hub deflag
+            // route (+bitch +botbitch [+backup] in shared state).
+            if let Some(entry) = self.fights.get_mut(&key) {
+                if now.saturating_duration_since(entry.1) >= Duration::from_secs(60) {
+                    let threshold = policy
+                        .settings
+                        .get("fight-threshold")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let protect = policy.chanflags & ChanFlags::PROTECT != 0;
+                    let bitch = policy.chanflags & ChanFlags::BITCH != 0;
+                    if protect && threshold > 0 && entry.0 > threshold && !bitch {
+                        actions.push(Action::Log(format!(
+                            "{}: NETFIGHT — {} fight events in the last minute \
+                             (threshold {threshold}); requesting lockdown",
+                            key, entry.0
+                        )));
+                        actions.push(Action::Coord(crate::coordination::CoordEvent::Deflag {
+                            channel: key.clone(),
+                            policy: "fight".to_string(),
+                        }));
+                    }
+                    entry.0 = 0;
+                    entry.1 = now;
+                }
             }
             if let Some(runtime) = self.channels.get_mut(&key) {
                 // Split purge past wait-split.
@@ -1249,6 +1322,8 @@ impl Engine {
             !victim.is_empty()
         };
         let _ = victim_was_member;
+        // Netfight accounting: a kicked non-bot is a fight event.
+        self.note_kick_fight(channel, victim, doc);
         // Our own nick got kicked: rejoin and note the reason.
         if victim.eq_ignore_ascii_case(&self.my_nick) {
             actions.push(Action::Send {
@@ -1607,6 +1682,58 @@ impl Engine {
             }
         }
         actions
+    }
+
+    /// Netfight accounting (wraith `fighting`): mode changes
+    /// (+o/-o/+b/-b/+e/-e/+I/-I) affecting non-bots increment the
+    /// per-channel counter; the sweep evaluates the minute window.
+    fn count_fights(
+        &mut self,
+        channel: &str,
+        modestring: &str,
+        args: &[String],
+        doc: &StateDocument,
+    ) -> Vec<Action> {
+        let mut events = 0u32;
+        let mut adding = true;
+        let mut params = args.iter().skip(2);
+        for c in modestring.chars() {
+            match c {
+                '+' => adding = true,
+                '-' => adding = false,
+                'o' | 'b' | 'e' | 'I' | 'v' => {
+                    let target = params.next().cloned().unwrap_or_default();
+                    let counts_fight = matches!(c, 'o' | 'b' | 'e' | 'I');
+                    if counts_fight {
+                        let is_bot = self.is_net_bot(&target) || Self::is_bot_nick(doc, &target);
+                        if !is_bot && !target.is_empty() {
+                            events = events.saturating_add(1);
+                        }
+                    }
+                }
+                // +k/+l carry params; -k/-l do not.
+                'k' | 'l' if adding => {
+                    let _ = params.next();
+                }
+                _ => {}
+            }
+        }
+        if events > 0 {
+            let key = channel.to_ascii_lowercase();
+            let entry = self.fights.entry(key).or_insert((0, Instant::now()));
+            entry.0 = entry.0.saturating_add(events);
+        }
+        Vec::new()
+    }
+
+    /// One non-bot was kicked: another fight event.
+    fn note_kick_fight(&mut self, channel: &str, victim: &str, doc: &StateDocument) {
+        let is_bot = self.is_net_bot(victim) || Self::is_bot_nick(doc, victim);
+        if !is_bot && !victim.is_empty() {
+            let key = channel.to_ascii_lowercase();
+            let entry = self.fights.entry(key).or_insert((0, Instant::now()));
+            entry.0 = entry.0.saturating_add(1);
+        }
     }
 }
 

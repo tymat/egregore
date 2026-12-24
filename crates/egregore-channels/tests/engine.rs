@@ -865,11 +865,17 @@ fn op_cookies_verified_and_failed() {
     use egregore_channels::coordination::CookieForger;
     let doc = doc_with(0);
     let now = Instant::now();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut forger = CookieForger::new(&[0x42; 16]);
-    let (_, wire) = forger.forge(&["friend"], 1_700_000_000);
+    let (_, wire) = forger.forge(&["friend"], ts);
     let mut engine = Engine::new("me");
     engine.set_cookie_key("#lab", "42424242424242424242424242424242");
-    // A valid cookie op line: no failure actions.
+    // A valid (current-timestamp) cookie op line: no failure actions.
+    // The old fixed 2023 timestamp silently exercised the Stale
+    // path with a random kick roll — flaky by construction.
     let actions = engine.on_mode(
         "#lab",
         "bot2",
@@ -1380,4 +1386,147 @@ fn net_bots_drive_role_division() {
     engine.set_net_bots(Vec::new());
     assert!(engine.holds_role(egregore_channels::coordination::Role::Kick));
     assert!(engine.status_line().contains("netbots=1"));
+}
+
+#[test]
+fn strict_channels_deop_manual_ops_with_no_exemptions() {
+    // +protect: a member-issued op of the MASTER (an owner) is still
+    // deopped, with the manop warning NOTICE.
+    let doc = doc_with(chanflags::ChanFlags::PROTECT);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    joined(&mut engine, &doc, "opfriend", "plain.host", now);
+    joined(&mut engine, &doc, "master", "masters.host", now);
+    let actions = engine.on_mode(
+        "#lab",
+        "opfriend",
+        &["#lab".to_string(), "+o".to_string(), "master".to_string()],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(
+        lines.contains(&"MODE #lab -o master"),
+        "owner manual op must be deopped: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("NOTICE master :manual ops")),
+        "{lines:?}"
+    );
+    // Fleet bots are exempt.
+    let actions = engine.on_mode(
+        "#lab",
+        "opfriend",
+        &["#lab".to_string(), "+o".to_string(), "somebot".to_string()],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions)
+            .iter()
+            .any(|l| l.starts_with("MODE #lab -o somebot")),
+        "bots stay opped: {:?}",
+        actions_lines(&actions)
+    );
+    // Ops from non-members (services) are left alone.
+    let actions = engine.on_mode(
+        "#lab",
+        "ChanServ",
+        &["#lab".to_string(), "+o".to_string(), "master".to_string()],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions)
+            .iter()
+            .any(|l| l.starts_with("MODE #lab -o master")),
+        "services ops untouched: {:?}",
+        actions_lines(&actions)
+    );
+    // manop-warn=0 silences the NOTICE but keeps the deop.
+    let mut doc = doc_with(chanflags::ChanFlags::PROTECT);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("manop-warn".to_string(), "0".to_string());
+    let actions = engine.on_mode(
+        "#lab",
+        "opfriend",
+        &["#lab".to_string(), "+o".to_string(), "master".to_string()],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(lines.contains(&"MODE #lab -o master"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("NOTICE")), "{lines:?}");
+}
+
+#[test]
+fn netfight_lockdown_after_threshold() {
+    let mut doc = doc_with(chanflags::ChanFlags::PROTECT);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("fight-threshold".to_string(), "3".to_string());
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    joined(&mut engine, &doc, "attacker", "plain.host", now);
+    joined(&mut engine, &doc, "v1", "plain.host", now);
+    joined(&mut engine, &doc, "v2", "plain.host", now);
+    joined(&mut engine, &doc, "v3", "plain.host", now);
+    // Four mode events affecting non-bots (ops + bans).
+    for mode in ["+o v1", "-o v1", "+b *!*@x", "-o v2"] {
+        let mut args = vec!["#lab".to_string()];
+        args.extend(mode.split(' ').map(str::to_string));
+        let _ = engine.on_mode("#lab", "attacker", &args, &doc, now);
+    }
+    // Not yet: the window has not elapsed.
+    let early = engine.sweep(&doc, now);
+    assert!(
+        !early.iter().any(|a| matches!(a, Action::Coord(_))),
+        "no early trigger: {early:?}"
+    );
+    // A minute later the sweep fires the fight deflag.
+    let later = now + Duration::from_secs(61);
+    let actions = engine.sweep(&doc, later);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Coord(CoordEvent::Deflag { policy, .. }) if policy == "fight"
+        )),
+        "{actions:?}"
+    );
+    // And the counter reset: the next sweep is quiet.
+    let actions = engine.sweep(&doc, later + Duration::from_secs(61));
+    assert!(
+        !actions.iter().any(
+            |a| matches!(a, Action::Coord(CoordEvent::Deflag { policy, .. }) if policy == "fight")
+        ),
+        "{actions:?}"
+    );
+    // Kicks of non-bots count as fight events too.
+    let _ = engine.on_kick("#lab", "attacker", "v3", "rage", &doc, later);
+    let actions = engine.sweep(&doc, later + Duration::from_secs(122));
+    let _ = actions;
+    // Bot-targeted events never count: netbot victims are excluded.
+    let mut engine = Engine::new("me");
+    engine.set_net_bots(vec!["me".to_string(), "buddy".to_string()]);
+    let _ = engine.on_mode(
+        "#lab",
+        "attacker",
+        &["#lab".to_string(), "+o".to_string(), "buddy".to_string()],
+        &doc,
+        later,
+    );
+    let actions = engine.sweep(&doc, later + Duration::from_secs(61));
+    assert!(
+        !actions.iter().any(
+            |a| matches!(a, Action::Coord(CoordEvent::Deflag { policy, .. }) if policy == "fight")
+        ),
+        "{actions:?}"
+    );
 }

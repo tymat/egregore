@@ -1376,9 +1376,11 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
                 HubTandemEvent::BotUp { .. }
                 | HubTandemEvent::BotDown { .. }
                 | HubTandemEvent::Displaced { .. } => true,
-                // `s` = replication, `kl` = killed-bot reports for the
-                // kill-threshold escalation.
-                HubTandemEvent::Frame { frame, .. } => frame.code == "s" || frame.code == "kl",
+                // `s` = replication, `kl` = killed-bot reports,
+                // `df` = deflag recommendations (fight lockdowns).
+                HubTandemEvent::Frame { frame, .. } => {
+                    frame.code == "s" || frame.code == "kl" || frame.code == "df"
+                }
                 _ => false,
             };
             if relevant && engine_tx.send(event).await.is_err() {
@@ -1503,6 +1505,8 @@ async fn replication_engine(
                                 &actor, &sender, &mut engine, &mut kills, &from, &frame,
                             )
                             .await;
+                        } else if frame.code == "df" {
+                            handle_deflag(&actor, &sender, &mut engine, &frame).await;
                         } else {
                             handle_leaf_share(&actor, &sender, &mut engine, &from, *frame)
                                 .await;
@@ -1580,6 +1584,58 @@ async fn handle_kill_report(
         maybe_start_full_sync(engine, actor, sender, nick).await;
     }
     kills.clear();
+}
+
+/// `df <chan> <policy>` deflag recommendations. `fight` (netfight
+/// past the threshold on a +protect channel) applies the do_protect
+/// lockdown — `+bitch +botbitch +backup` on that channel in shared
+/// state — and forces a resync so every leaf's policy picks it up.
+/// Other policies are logged (the engine already applied its local
+/// response).
+async fn handle_deflag(
+    actor: &Arc<state_actor::StateActor>,
+    sender: &TandemHubSender,
+    engine: &mut SyncEngine,
+    frame: &Frame,
+) {
+    let (Some(channel), Some(policy)) = (frame.arg(0), frame.arg(1)) else {
+        return;
+    };
+    if policy != "fight" {
+        eprintln!("egregore: deflag {channel} {policy} (logged)");
+        return;
+    }
+    eprintln!(
+        "egregore: SECURITY: netfight on {channel} — applying \
+         +bitch +botbitch +backup"
+    );
+    let key = StateDocument::channel_key(channel);
+    let outcome = actor
+        .mutate(Box::new(move |doc: &mut StateDocument| {
+            if let Some(channel) = doc.channels.get_mut(&key) {
+                channel.chanflags |= egregore_channels::flags::ChanFlags::BITCH
+                    | egregore_channels::flags::ChanFlags::BOTBITCH
+                    | egregore_channels::flags::ChanFlags::BACKUP;
+            }
+            Ok(None)
+        }))
+        .await;
+    if let Err(reason) = outcome {
+        eprintln!("egregore: fight lockdown mutation failed: {reason}");
+    }
+    let linked: Vec<String> = engine.linked.iter().cloned().collect();
+    for nick in &linked {
+        let _ = sender
+            .send_to(
+                nick,
+                Frame::from_args(
+                    "aw",
+                    vec![format!("netfight on {channel} — lockdown applied")],
+                ),
+            )
+            .await;
+        maybe_start_full_sync(engine, actor, sender, nick).await;
+    }
 }
 
 /// Start a full sync for `nick` when both its sync writer and its
