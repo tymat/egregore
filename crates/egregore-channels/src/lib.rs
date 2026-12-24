@@ -14,6 +14,7 @@
 )]
 
 pub mod bantype;
+pub mod coordination;
 pub mod engine;
 pub mod flags;
 pub mod flood;

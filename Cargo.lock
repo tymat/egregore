@@ -718,6 +718,8 @@ dependencies = [
  "egregore-core",
  "egregore-irc",
  "egregore-store",
+ "hmac",
+ "sha2",
  "thiserror 2.0.24",
  "tokio",
 ]
