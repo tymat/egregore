@@ -24,3 +24,29 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: Tests
         run: cargo test --workspace
+
+  # Fuzz smoke (openspec change `add-reliability-rules`): every
+  # cargo-fuzz target builds on nightly and runs briefly. A panic
+  # found by any target is a release-blocking defect. Full fuzzing
+  # campaigns stay local (cargo-fuzz corpora need long runs and
+  # dedicated storage); CI proves the harnesses build and survive a
+  # short campaign from an empty corpus.
+  fuzz:
+    runs-on: ubuntu-latest
+    container: rust:nightly-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Install clang (libFuzzer linking)
+        run: apt-get update -qq && apt-get install -y -qq clang
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Fuzz smoke (10s per target)
+        run: |
+          cd fuzz
+          for target in tandem_codec irc_parse_line mask_match parse_hub parse_leaf parse_server_entry state_deserialize; do
+            echo "::group::fuzz $target"
+            cargo fuzz run "$target" -- -max_total_time=10 -rss_limit_mb=2560
+            echo "::endgroup::"
+          done

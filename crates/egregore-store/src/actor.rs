@@ -155,8 +155,10 @@ async fn core_task(
     let mut last_save = tokio::time::Instant::now();
     let mut day_tag = utc_day(now_unix());
     let mut debounce = tokio::time::interval(SAVE_DEBOUNCE);
+    debounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     debounce.tick().await;
     let mut day_check = tokio::time::interval(DAY_CHECK_INTERVAL);
+    day_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     day_check.tick().await;
     loop {
         tokio::select! {

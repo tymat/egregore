@@ -106,6 +106,10 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
 
     let obs = Arc::new(LeafObs::default());
 
+    // Restart-storm guard (add-reliability-rules): degrade latch for
+    // flapping hub links — actions suspend, IRC stays up.
+    let storm = Arc::new(StormGuard::new());
+
     // Leaf-side traffic accounting for the IRC plane (the hub counts
     // botnet/console/transfer itself; IRC bytes only exist here). The
     // 60s lo snapshot forwards today/lifetime to the hub registry.
@@ -127,6 +131,7 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         bridge,
         release_key,
         Arc::clone(&obs),
+        Arc::clone(&storm),
     ));
 
     // IRC runtime (add-irc-client): the bot's server pool (per-bot
@@ -174,9 +179,12 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         let handle = irc_handle.clone();
         let obs = Arc::clone(&obs);
         let irc_traffic = Arc::clone(&irc_traffic);
+        let storm = Arc::clone(&storm);
         let mut metric_tick: u32 = 0;
+        let mut degrade_announced = false;
         async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await; // the first tick fires immediately
             loop {
                 tokio::select! {
@@ -368,6 +376,24 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                     format!("bot={nick}"),
                                     obs.flood_punishments.load(Relaxed),
                                 ),
+                                (
+                                    "leaf_degraded",
+                                    format!("bot={nick}"),
+                                    u64::from(storm.degraded()),
+                                ),
+                                // Bounded-queue saturation (§14): IRC
+                                // event backpressure hits and dropped
+                                // advisory commands.
+                                (
+                                    "leaf_irc_event_backpressure_total",
+                                    format!("bot={nick}"),
+                                    handle.queue_saturation().0,
+                                ),
+                                (
+                                    "leaf_irc_commands_dropped_total",
+                                    format!("bot={nick}"),
+                                    handle.queue_saturation().1,
+                                ),
                             ];
                             // IRC traffic (today/lifetime split kept by
                             // the leaf accountant; the hub's debug
@@ -407,7 +433,50 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                 engine.set_cookie_key(&channel.dname, key);
                             }
                         }
-                        let actions = engine.sweep(&doc, std::time::Instant::now());
+                        // Storm degrade (add-reliability-rules): the hub
+                        // link is flapping, so the replica may be
+                        // stale — keep IRC, suspend acting on it, and
+                        // announce both edges once.
+                        if storm.degraded() {
+                            if !degrade_announced {
+                                degrade_announced = true;
+                                eprintln!(
+                                    "egregore: irc `{nick}` NET ALARM: restart \
+                                     storm — degraded mode (actions suspended, \
+                                     IRC links kept)"
+                                );
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let _ = to_hub
+                                    .send(Frame::from_args(
+                                        "lo",
+                                        egregore_observability::lo::encode_lo(
+                                            &nick,
+                                            egregore_observability::classes::Class::Warn,
+                                            egregore_observability::lo::normalize(
+                                                now,
+                                                obs.current_offset(),
+                                            ),
+                                            "NET ALARM: restart storm — degraded mode \
+                                             (actions suspended, IRC links kept)",
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        } else if degrade_announced {
+                            degrade_announced = false;
+                            eprintln!(
+                                "egregore: irc `{nick}` storm recovered — \
+                                 actions resumed"
+                            );
+                        }
+                        let actions = if storm.degraded() {
+                            Vec::new()
+                        } else {
+                            engine.sweep(&doc, std::time::Instant::now())
+                        };
                         for action in actions {
                             apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
                         }
@@ -513,6 +582,67 @@ impl LeafObs {
 
     fn current_offset(&self) -> i64 {
         self.offset.lock().map(|slot| *slot).unwrap_or(0)
+    }
+}
+
+/// Restart-storm guard (add-reliability-rules): tracks tandem session
+/// restarts; N within M trips a controlled global degrade — keep the
+/// IRC connections, suspend acting on possibly-stale state, alarm —
+/// and never exits the process. A session that stayed up at least
+/// `STORM_HEALTHY` clears both the window and the degrade.
+struct StormGuard {
+    degraded: std::sync::atomic::AtomicBool,
+    restarts: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+}
+
+/// Storm threshold: session restarts within the window.
+const STORM_N: usize = 5;
+/// Storm window.
+const STORM_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// A session this long counts as healthy (resets the window).
+const STORM_HEALTHY: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl StormGuard {
+    fn new() -> Self {
+        StormGuard {
+            degraded: std::sync::atomic::AtomicBool::new(false),
+            restarts: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    /// Record one session restart; true when this trip newly entered
+    /// degraded mode (the caller raises the alarm).
+    fn record_restart(&self) -> bool {
+        if let Ok(mut restarts) = self.restarts.lock() {
+            restarts.push_back(std::time::Instant::now());
+            while let Some(oldest) = restarts.front() {
+                if oldest.elapsed() >= STORM_WINDOW {
+                    restarts.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if restarts.len() >= STORM_N {
+                return !self
+                    .degraded
+                    .swap(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        false
+    }
+
+    /// A healthy-length session ended: reset the window and lift the
+    /// degrade (returns true when a degrade was lifted).
+    fn note_healthy(&self) -> bool {
+        if let Ok(mut restarts) = self.restarts.lock() {
+            restarts.clear();
+        }
+        self.degraded
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn degraded(&self) -> bool {
+        self.degraded.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -965,6 +1095,7 @@ async fn leaf_transport_loop(
     mut bridge: LeafBridge,
     release_key: Option<egregore_updates::artifact::ReleaseKey>,
     obs: Arc<LeafObs>,
+    storm: Arc<StormGuard>,
 ) {
     if hubs.is_empty() {
         report_leaf_event(&LeafEvent::ConnectFailed {
@@ -1001,6 +1132,7 @@ async fn leaf_transport_loop(
                 let update_channel = connection.take_update();
                 match connection.take_tandem() {
                     Some(channel) => {
+                        let session_start = std::time::Instant::now();
                         drive_tandem_session(
                             channel,
                             sync_channel,
@@ -1014,6 +1146,23 @@ async fn leaf_transport_loop(
                             Arc::clone(&obs),
                         )
                         .await;
+                        // Storm accounting: a healthy-length session
+                        // resets the window (and lifts a degrade); a
+                        // short one counts toward the storm.
+                        if session_start.elapsed() >= STORM_HEALTHY {
+                            if storm.note_healthy() {
+                                eprintln!(
+                                    "egregore: leaf `{user}`: storm recovered \
+                                     (stable session)"
+                                );
+                            }
+                        } else if storm.record_restart() {
+                            eprintln!(
+                                "egregore: leaf `{user}`: NET ALARM: restart \
+                                 storm — degraded mode (actions suspended, \
+                                 IRC links kept)"
+                            );
+                        }
                     }
                     None => {
                         report_leaf_event(&LeafEvent::Disconnected {
@@ -1848,6 +1997,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     let sweeper_state = Arc::clone(&web_state);
     let sweeper = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -1869,6 +2019,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     let console_away = tokio::spawn(async move {
         let mut away_sent = false;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -1937,6 +2088,7 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         let beacon_sender = sender.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -2983,5 +3135,41 @@ mod coordination_bridge_tests {
             decode_coord_frame("me", &frame),
             Some(CoordInput::KlEscalated { dead: 3 })
         );
+    }
+}
+
+#[cfg(test)]
+mod storm_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn storm_trips_at_threshold_and_recovers() {
+        let guard = StormGuard::new();
+        // Below the threshold: no degrade, no alarm.
+        for _ in 0..(STORM_N - 1) {
+            assert!(!guard.record_restart());
+        }
+        assert!(!guard.degraded());
+        // The Nth restart within the window trips the degrade (the
+        // alarm fires exactly once).
+        assert!(guard.record_restart());
+        assert!(guard.degraded());
+        assert!(!guard.record_restart(), "alarm must not refire");
+        // A healthy-length session lifts the degrade and clears the
+        // window: the next restart alone does not re-trip it.
+        assert!(guard.note_healthy());
+        assert!(!guard.degraded());
+        assert!(!guard.record_restart());
+    }
+
+    #[test]
+    fn healthy_sessions_do_not_accumulate() {
+        let guard = StormGuard::new();
+        for _ in 0..10 {
+            assert!(!guard.record_restart());
+            let _ = guard.note_healthy();
+        }
+        assert!(!guard.degraded(), "healthy spacing must never trip");
     }
 }

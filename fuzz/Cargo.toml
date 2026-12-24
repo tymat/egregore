@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 egregore-core = { path = "../crates/egregore-core" }
 egregore-store = { path = "../crates/egregore-store" }
 egregore-irc = { path = "../crates/egregore-irc" }
+egregore-botnet = { path = "../crates/egregore-botnet" }
 
 # Fuzzing requires nightly: `cargo +nightly fuzz run <target>`.
 # The fuzz crate is excluded from the workspace so normal
@@ -55,6 +56,13 @@ bench = false
 [[bin]]
 name = "irc_parse_line"
 path = "fuzz_targets/irc_parse_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tandem_codec"
+path = "fuzz_targets/tandem_codec.rs"
 test = false
 doc = false
 bench = false

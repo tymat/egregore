@@ -345,7 +345,7 @@ async fn origin_spoofing_is_blocked() {
             .unwrap();
     }
     let mut counted = false;
-    let mut deadline = tokio::time::Instant::now()
+    let deadline = tokio::time::Instant::now()
         .checked_add(Duration::from_secs(5))
         .unwrap_or_else(tokio::time::Instant::now);
     while tokio::time::Instant::now() < deadline {

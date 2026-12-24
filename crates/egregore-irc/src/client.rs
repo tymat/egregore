@@ -142,10 +142,52 @@ impl ClientConfig {
     }
 }
 
+/// Bounded event queue capacity (add-reliability-rules): headroom for
+/// a server flood while the consumer works through it; beyond this,
+/// backpressure (never a drop, never unbounded growth).
+const EVENT_QUEUE_CAP: usize = 4096;
+
+/// Command queue capacity: advisory engine→driver commands; on
+/// saturation they drop (counted) — state sync re-derives anything
+/// lost.
+const COMMAND_QUEUE_CAP: usize = 1024;
+
+/// The driver's event sink: a bounded queue with backpressure and a
+/// surfaced saturation counter (mode > chat prioritization lives in
+/// the scheduler; this is the inbound side).
+#[derive(Clone)]
+struct EventSink {
+    tx: mpsc::Sender<Event>,
+    saturated: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl EventSink {
+    /// Deliver one event. Fast path: lock-free try-send. Full queue:
+    /// count the saturation, then apply backpressure — events are
+    /// never dropped and memory never grows past the bound.
+    async fn deliver(&self, event: Event) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Err(err) = self.tx.try_send(event) {
+            self.saturated.fetch_add(1, Relaxed);
+            if let mpsc::error::TrySendError::Full(event) = err {
+                let _ = self.tx.send(event).await;
+            }
+        }
+    }
+
+    /// How many times the queue was found full (the backpressure
+    /// metric).
+    fn saturation(&self) -> u64 {
+        self.saturated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// A running client driver handle.
 pub struct IrcClient {
-    events: Option<mpsc::UnboundedReceiver<Event>>,
-    commands: mpsc::UnboundedSender<Command>,
+    events: Option<mpsc::Receiver<Event>>,
+    commands: mpsc::Sender<Command>,
+    command_saturation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    event_sink: Option<EventSink>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -153,43 +195,71 @@ pub struct IrcClient {
 impl IrcClient {
     /// Spawn the driver for one bot.
     pub fn spawn(config: ClientConfig) -> IrcClient {
-        let (events_tx, events) = mpsc::unbounded_channel();
-        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::channel(EVENT_QUEUE_CAP);
+        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE_CAP);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(run(config, events_tx, commands_rx, shutdown_rx));
+        let saturated = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let command_saturation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sink = EventSink {
+            tx: events_tx,
+            saturated: std::sync::Arc::clone(&saturated),
+        };
+        let task = tokio::spawn(run(config, sink.clone(), commands_rx, shutdown_rx));
         IrcClient {
             events: Some(events),
             commands: commands_tx,
+            command_saturation,
+            event_sink: Some(sink),
             shutdown: shutdown_tx,
             task,
         }
     }
 
-    /// Take the event receiver (the driver keeps running; a dropped
-    /// receiver means events go unread).
-    pub fn take_events(&mut self) -> mpsc::UnboundedReceiver<Event> {
-        self.events
-            .take()
-            .unwrap_or_else(|| mpsc::unbounded_channel().1)
+    /// Saturation counters: (event backpressure events, dropped
+    /// commands) — the bounded-queue surface (§14 metrics).
+    pub fn queue_saturation(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let events = self
+            .event_sink
+            .as_ref()
+            .map(EventSink::saturation)
+            .unwrap_or(0);
+        let commands = self.command_saturation.load(Relaxed);
+        (events, commands)
     }
 
-    /// Send a command; a stopped driver swallows it.
+    /// Take the event receiver (the driver keeps running; a dropped
+    /// receiver means delivers become no-ops).
+    pub fn take_events(&mut self) -> mpsc::Receiver<Event> {
+        self.events
+            .take()
+            .unwrap_or_else(|| mpsc::channel(EVENT_QUEUE_CAP).1)
+    }
+
+    /// Send a command; a stopped driver swallows it. A full queue
+    /// drops it (counted) — commands are advisory, state sync
+    /// re-derives anything lost.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.commands.try_send(command).is_err() {
+            self.command_saturation.fetch_add(1, Relaxed);
+        }
     }
 
     /// A cheap clonable handle for other tasks to send commands.
     pub fn handle(&self) -> ClientHandle {
         ClientHandle {
             commands: self.commands.clone(),
+            saturation: std::sync::Arc::clone(&self.command_saturation),
+            sink: self.event_sink.clone(),
         }
     }
 
     /// Borrow the event receiver (tests); after [`Self::take_events`]
     /// this yields an empty channel.
-    pub fn events(&mut self) -> &mut mpsc::UnboundedReceiver<Event> {
+    pub fn events(&mut self) -> &mut mpsc::Receiver<Event> {
         self.events
-            .get_or_insert_with(|| mpsc::unbounded_channel().1)
+            .get_or_insert_with(|| mpsc::channel(EVENT_QUEUE_CAP).1)
     }
 
     /// Stop the driver and await it.
@@ -225,12 +295,28 @@ struct Session {
 /// A clonable command handle into a running driver.
 #[derive(Clone)]
 pub struct ClientHandle {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::Sender<Command>,
+    saturation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sink: Option<EventSink>,
 }
 
 impl ClientHandle {
+    /// Send a command; a stopped driver swallows it. A full queue
+    /// drops it (counted) — commands are advisory.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.commands.try_send(command).is_err() {
+            self.saturation.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Saturation counters: (event backpressure hits, dropped
+    /// commands) — the bounded-queue surface (§14 metrics).
+    pub fn queue_saturation(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let events = self.sink.as_ref().map(EventSink::saturation).unwrap_or(0);
+        let commands = self.saturation.load(Relaxed);
+        (events, commands)
     }
 }
 
@@ -238,8 +324,8 @@ impl ClientHandle {
 /// shutdown.
 async fn run(
     config: ClientConfig,
-    events: mpsc::UnboundedSender<Event>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: EventSink,
+    mut commands: mpsc::Receiver<Command>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut pool = ServerPool::shuffled(config.pool.clone());
@@ -258,21 +344,27 @@ async fn run(
             continue;
         };
         if !wait.is_zero() {
-            let _ = events.send(Event::Rotating(format!(
-                "full pool cycle failed; waiting {}s",
-                wait.as_secs()
-            )));
+            events
+                .deliver(Event::Rotating(format!(
+                    "full pool cycle failed; waiting {}s",
+                    wait.as_secs()
+                )))
+                .await;
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = tokio::time::sleep(wait) => {}
             }
         }
-        let _ = events.send(Event::Rotating(format!("{}:{}", entry.host, entry.port)));
+        events
+            .deliver(Event::Rotating(format!("{}:{}", entry.host, entry.port)))
+            .await;
         let stream = match conn::connect(&entry).await {
             Ok(stream) => stream,
             Err(err) => {
                 pool.mark_failure();
-                let _ = events.send(Event::Disconnected(format!("connect: {err}")));
+                events
+                    .deliver(Event::Disconnected(format!("connect: {err}")))
+                    .await;
                 continue;
             }
         };
@@ -293,7 +385,7 @@ async fn run(
             SessionEnd::Fatal(reason) => reason,
             SessionEnd::Eof => "eof".to_string(),
         };
-        let _ = events.send(Event::Disconnected(reason));
+        events.deliver(Event::Disconnected(reason)).await;
         // Wraith `server_secondly` reconnect gating: wait the cycle
         // time before the next attempt.
         tokio::select! {
@@ -315,8 +407,8 @@ enum SessionEnd {
 async fn run_session(
     config: Arc<ClientConfig>,
     stream: IrcStream,
-    events: &mpsc::UnboundedSender<Event>,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    events: &EventSink,
+    commands: &mut mpsc::Receiver<Command>,
     shutdown: &mut watch::Receiver<bool>,
     pool: &mut ServerPool,
 ) -> SessionEnd {
@@ -489,7 +581,7 @@ enum LineOutcome {
 /// belong to later changes — the driver runs the resolution with
 /// what it knows and the channel engine can force a mode via
 /// `Command::Send`.
-async fn deaf_resolution(session: &mut Session, events: &mpsc::UnboundedSender<Event>) {
+async fn deaf_resolution(session: &mut Session, events: &EventSink) {
     let _ = events;
     let deaf = match session.features.deaf {
         Some(deaf) if session.in_deaf => Some(deaf),
@@ -502,11 +594,7 @@ async fn deaf_resolution(session: &mut Session, events: &mpsc::UnboundedSender<E
 }
 
 /// Parse + dispatch one inbound message.
-async fn dispatch(
-    session: &mut Session,
-    events: &mpsc::UnboundedSender<Event>,
-    message: Message,
-) -> LineOutcome {
+async fn dispatch(session: &mut Session, events: &EventSink, message: Message) -> LineOutcome {
     let now = std::time::Instant::now();
     let command = message.command.clone();
     let params = message.params.clone();
@@ -530,14 +618,14 @@ async fn dispatch(
                 session
                     .scheduler
                     .set_lag(u32::try_from(lag).unwrap_or(u32::MAX));
-                let _ = events.send(Event::Lag(lag));
+                events.deliver(Event::Lag(lag)).await;
             }
         }
         "001" => {
             session.registered = true;
             if let Some(accepted) = params.first() {
                 session.nicks.accepted(accepted);
-                let _ = events.send(Event::Nick(accepted.clone()));
+                events.deliver(Event::Nick(accepted.clone())).await;
             }
             // Usermode defaults (wraith `+iws`, configurable; an
             // empty string skips the MODE entirely).
@@ -591,7 +679,7 @@ async fn dispatch(
             if session.features.penalty {
                 session.scheduler.set_penalties(true);
             }
-            session.maybe_announce(events);
+            session.maybe_announce(events).await;
             // DEAF/CALLERID self-management.
             if let (Some(deaf), true) = (session.features.deaf, deaf_wanted(session)) {
                 if !session.in_deaf {
@@ -662,7 +750,7 @@ async fn dispatch(
         }
         "354" => {
             if let Some(entry) = crate::who::parse_354(&params) {
-                let _ = events.send(Event::Who(entry));
+                events.deliver(Event::Who(entry)).await;
             }
         }
         "315" => {
@@ -672,7 +760,7 @@ async fn dispatch(
                 for line in session.who.end_of_who(channel) {
                     let _ = session.scheduler.enqueue(Dest::MODE, &line, now);
                 }
-                let _ = events.send(Event::WhoEnd(channel.clone()));
+                events.deliver(Event::WhoEnd(channel.clone())).await;
             }
         }
         "JOIN" => {
@@ -688,7 +776,7 @@ async fn dispatch(
             let new_nick = params.first().cloned().unwrap_or_default();
             if prefix_nick.eq_ignore_ascii_case(session.nicks.current()) {
                 session.nicks.accepted(&new_nick);
-                let _ = events.send(Event::NickForced(new_nick));
+                events.deliver(Event::NickForced(new_nick)).await;
             } else if session.nicks.regain_pending() {
                 // Someone gave up a nick we want: poll it now (the
                 // debounce decides whether we act).
@@ -703,7 +791,7 @@ async fn dispatch(
         "376" | "422" => {
             // End of MOTD (or MOTD missing): the registration burst
             // is complete even without 005.
-            session.maybe_announce(events);
+            session.maybe_announce(events).await;
         }
         "465" => return LineOutcome::Fatal("klined".to_string()),
         "451" => return LineOutcome::Fatal("not registered".to_string()),
@@ -715,17 +803,19 @@ async fn dispatch(
         }
         _ => {}
     }
-    let _ = events.send(Event::Line(message));
+    events.deliver(Event::Line(message)).await;
     LineOutcome::Continue
 }
 
 impl Session {
     /// Announce registration once negotiation has had its chance
     /// (first 005 after 001; end-of-MOTD fallback).
-    fn maybe_announce(&mut self, events: &mpsc::UnboundedSender<Event>) {
+    async fn maybe_announce(&mut self, events: &EventSink) {
         if self.registered && !self.announced {
             self.announced = true;
-            let _ = events.send(Event::Registered(Box::new(self.features.clone())));
+            events
+                .deliver(Event::Registered(Box::new(self.features.clone())))
+                .await;
         }
     }
 }
