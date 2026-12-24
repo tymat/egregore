@@ -82,6 +82,15 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
     // swapped atomically and delta-maintained.
     let replica = Arc::new(ArcSwap::from_pointee(StateDocument::empty()));
 
+    // Coordination bridge: engine frames flow to the hub, hub frames
+    // flow to the IRC runtime (gi/mr/kl/df/rc).
+    let (to_hub_tx, to_hub_rx) = tokio::sync::mpsc::channel::<Frame>(64);
+    let (from_hub_tx, mut from_hub_rx) = tokio::sync::mpsc::channel::<CoordSignal>(64);
+    let bridge = LeafBridge {
+        to_hub: to_hub_rx,
+        from_hub: from_hub_tx,
+    };
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let transport = tokio::spawn(leaf_transport_loop(
         hubs,
@@ -90,12 +99,14 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         leaf_key,
         Arc::clone(&replica),
         shutdown_rx,
+        bridge,
     ));
 
     // IRC runtime (add-irc-client): the bot's server pool (per-bot
     // override or the shared list), flood-safe scheduler, nick
-    // management, health. Events log for now; the channel engine
-    // (add-channel-engine) consumes them next.
+    // management, health. The channel engine consumes every line;
+    // coordination frames from the hub and a 10s tick (sweep, role
+    // rebalance, cookie-key refresh) join the same loop.
     let pool = bot.servers.clone().unwrap_or_else(|| cfg.servers.clone());
     let mut irc_config = egregore_irc::client::ClientConfig::new(nick, pool);
     if let Some(ircname) = bot.ircname.clone() {
@@ -108,55 +119,131 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
         let mut events = irc.take_events();
         let replica = Arc::clone(&replica);
         let mut engine = egregore_channels::engine::Engine::new(&nick);
+        let to_hub = to_hub_tx.clone();
+        let handle = irc_handle.clone();
         async move {
-            while let Some(event) = events.recv().await {
-                report_irc_event(&nick, &event);
-                // On registration, join the replica's channels
-                // (wraith `join_chans`; private/group filtering
-                // lands with coordination).
-                if matches!(event, egregore_irc::client::Event::Registered(_)) {
-                    // The full sync may still be in flight — wait for
-                    // a non-empty replica (≤30s), then join.
-                    let replica = Arc::clone(&replica);
-                    let handle = irc_handle.clone();
-                    tokio::spawn(async move {
-                        let deadline = std::time::Instant::now()
-                            .checked_add(std::time::Duration::from_secs(30))
-                            .unwrap_or_else(std::time::Instant::now);
-                        loop {
-                            let doc = replica.load_full();
-                            if !doc.channels.is_empty() || std::time::Instant::now() > deadline {
-                                for channel in doc.channels.values() {
-                                    if !channel.dname.starts_with('#') {
-                                        continue;
-                                    }
-                                    handle.send(egregore_irc::client::Command::Send(
-                                        egregore_irc::scheduler::Dest::SERVER,
-                                        format!("JOIN {}", channel.dname),
-                                    ));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            tick.tick().await; // the first tick fires immediately
+            loop {
+                tokio::select! {
+                    event = events.recv() => {
+                        let Some(event) = event else { break };
+                        report_irc_event(&nick, &event);
+                        match &event {
+                            egregore_irc::client::Event::Registered(features) => {
+                                if let Some(network) = &features.network {
+                                    engine.set_network(network);
                                 }
-                                break;
+                                // On registration, join the replica's
+                                // channels (wraith `join_chans`).
+                                let replica = Arc::clone(&replica);
+                                let handle = handle.clone();
+                                tokio::spawn(async move {
+                                    let deadline = std::time::Instant::now()
+                                        .checked_add(std::time::Duration::from_secs(30))
+                                        .unwrap_or_else(std::time::Instant::now);
+                                    loop {
+                                        let doc = replica.load_full();
+                                        if !doc.channels.is_empty()
+                                            || std::time::Instant::now() > deadline
+                                        {
+                                            for channel in doc.channels.values() {
+                                                if !channel.dname.starts_with('#') {
+                                                    continue;
+                                                }
+                                                handle.send(
+                                                    egregore_irc::client::Command::Send(
+                                                        egregore_irc::scheduler::Dest::SERVER,
+                                                        format!("JOIN {}", channel.dname),
+                                                    ),
+                                                );
+                                            }
+                                            break;
+                                        }
+                                        tokio::time::sleep(
+                                            std::time::Duration::from_millis(500),
+                                        )
+                                        .await;
+                                    }
+                                });
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            egregore_irc::client::Event::Lag(secs) => {
+                                engine.set_lag(u32::try_from(*secs).unwrap_or(u32::MAX));
+                            }
+                            egregore_irc::client::Event::Line(message) => {
+                                // Our own prefix teaches us our
+                                // userhost (get-in requests need it).
+                                if let Some(egregore_irc::line::Prefix::Client {
+                                    nick: seen,
+                                    user: Some(user),
+                                    host: Some(host),
+                                }) = &message.prefix
+                                {
+                                    if seen.eq_ignore_ascii_case(&nick)
+                                        && !user.is_empty()
+                                        && !host.is_empty()
+                                    {
+                                        engine.set_my_userhost(&format!(
+                                            "{seen}!{user}@{host}"
+                                        ));
+                                    }
+                                }
+                                let doc = replica.load_full();
+                                let actions =
+                                    engine.on_irc_message(message, &doc, std::time::Instant::now());
+                                for action in actions {
+                                    apply_action(&nick, action, &handle, &to_hub).await;
+                                }
+                            }
+                            _ => {}
                         }
-                    });
-                }
-                // Channel engine: enforcement decisions per event.
-                if let egregore_irc::client::Event::Line(message) = &event {
-                    let doc = replica.load_full();
-                    let actions = engine.on_irc_message(message, &doc, std::time::Instant::now());
-                    for action in actions {
-                        match action {
-                            egregore_channels::engine::Action::Send { dest, line } => {
-                                eprintln!("egregore: irc `{nick}` engine[{dest}]: {line}");
-                                irc_handle.send(egregore_irc::client::Command::Send(
-                                    map_engine_dest(dest),
-                                    line,
-                                ));
+                    }
+                    signal = from_hub_rx.recv() => {
+                        match signal {
+                            Some(CoordSignal::NetBots(bots)) => engine.set_net_bots(bots),
+                            Some(CoordSignal::Frame(frame)) => {
+                                if let Some(input) = decode_coord_frame(&nick, &frame) {
+                                    let doc = replica.load_full();
+                                    let actions = engine.on_coordination(
+                                        input,
+                                        &doc,
+                                        std::time::Instant::now(),
+                                    );
+                                    for action in actions {
+                                        apply_action(&nick, action, &handle, &to_hub).await;
+                                    }
+                                } else if frame.code == "rc" {
+                                    execute_rc(&nick, &frame, &handle, &to_hub, &engine).await;
+                                } else if frame.code == "aw" {
+                                    eprintln!(
+                                        "egregore: irc `{nick}` NET ALARM: {}",
+                                        frame.args.join(" ")
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "egregore: irc `{nick}` tandem: {}",
+                                        frame.render()
+                                    );
+                                }
                             }
-                            egregore_channels::engine::Action::Log(text) => {
-                                eprintln!("egregore: irc `{nick}` engine: {text}");
+                            None => {
+                                // Transport between sessions; the next
+                                // link re-announces the net.
                             }
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let doc = replica.load_full();
+                        // Cookie keys ride the shared state
+                        // (`cookie-key` setting per channel).
+                        for channel in doc.channels.values() {
+                            if let Some(key) = channel.settings.get("cookie-key") {
+                                engine.set_cookie_key(&channel.dname, key);
+                            }
+                        }
+                        let actions = engine.sweep(&doc, std::time::Instant::now());
+                        for action in actions {
+                            apply_action(&nick, action, &handle, &to_hub).await;
                         }
                     }
                 }
@@ -185,6 +272,310 @@ fn map_engine_dest(dest: &str) -> egregore_irc::scheduler::Dest {
         "MODE" => egregore_irc::scheduler::Dest::MODE,
         "HELP" => egregore_irc::scheduler::Dest::HELP,
         _ => egregore_irc::scheduler::Dest::SERVER,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Coordination bridge (leaf side)
+// ---------------------------------------------------------------------
+
+/// Hub → engine signals on the coordination bridge.
+enum CoordSignal {
+    /// The linked net (re)formed; empty = single-bot fallback.
+    NetBots(Vec<String>),
+    /// A tandem frame for the engine/driver (gi/mr/kl/aw/rc).
+    Frame(Frame),
+}
+
+/// The leaf-side coordination bridge: engine-produced frames flow to
+/// the hub, hub frames flow to the IRC runtime.
+struct LeafBridge {
+    to_hub: tokio::sync::mpsc::Receiver<Frame>,
+    from_hub: tokio::sync::mpsc::Sender<CoordSignal>,
+}
+
+/// Engine → tandem frame. `gi` subcodes carry the requesting nick so
+/// responders can target their op at the requester.
+fn encode_coord_event(
+    my_nick: &str,
+    event: &egregore_channels::coordination::CoordEvent,
+) -> Option<Frame> {
+    use egregore_channels::coordination::CoordEvent;
+    Some(match event {
+        CoordEvent::OpRequest { channel, view } => Frame::from_args(
+            "gi",
+            vec![
+                "o".to_string(),
+                my_nick.to_string(),
+                channel.clone(),
+                view.network.clone(),
+                view.members.to_string(),
+                view.probe.clone(),
+            ],
+        ),
+        CoordEvent::GetIn { channel, userhost } => Frame::from_args(
+            "gi",
+            vec![
+                "i".to_string(),
+                my_nick.to_string(),
+                channel.clone(),
+                userhost.clone(),
+            ],
+        ),
+        CoordEvent::KeyRelay { channel, key } => Frame::from_args(
+            "gi",
+            vec![
+                "K".to_string(),
+                my_nick.to_string(),
+                channel.clone(),
+                key.clone(),
+            ],
+        ),
+        CoordEvent::MrShare { to, channel, line } => {
+            // `MODE <chan> <flags> <targets>` → mr <to> <chan> <flags>
+            // <targets…> (skip the MODE verb and the channel).
+            let mut args = vec!["m".to_string(), to.clone(), channel.clone()];
+            args.extend(line.split_ascii_whitespace().skip(2).map(str::to_string));
+            Frame::from_args("mr", args)
+        }
+        CoordEvent::Killed { nick } => Frame::from_args("kl", vec![nick.clone()]),
+        CoordEvent::Deflag { channel, policy } => {
+            Frame::from_args("df", vec![channel.clone(), policy.clone()])
+        }
+    })
+}
+
+/// Tandem frame → engine input. Only coordination-family frames
+/// decode; everything else is None.
+fn decode_coord_frame(
+    my_nick: &str,
+    frame: &Frame,
+) -> Option<egregore_channels::coordination::CoordInput> {
+    use egregore_channels::coordination::{ChannelView, CoordInput};
+    match frame.code.as_str() {
+        // gi o <from> <chan> <net> <members> <probe>
+        "gi" => match frame.arg(0) {
+            Some("o") => {
+                let (Some(from), Some(channel), Some(network), Some(members), Some(probe)) = (
+                    frame.arg(1),
+                    frame.arg(2),
+                    frame.arg(3),
+                    frame.arg(4),
+                    frame.arg(5),
+                ) else {
+                    return None;
+                };
+                if from.eq_ignore_ascii_case(my_nick) {
+                    return None; // our own request echoed back
+                }
+                Some(CoordInput::GiO {
+                    from: from.to_string(),
+                    channel: channel.to_string(),
+                    view: ChannelView {
+                        network: network.to_string(),
+                        members: members.parse::<u32>().unwrap_or(0),
+                        probe: probe.to_string(),
+                    },
+                })
+            }
+            // gi i <from> <chan> <userhost>
+            Some("i") => {
+                let (Some(from), Some(channel), Some(userhost)) =
+                    (frame.arg(1), frame.arg(2), frame.arg(3))
+                else {
+                    return None;
+                };
+                if from.eq_ignore_ascii_case(my_nick) {
+                    return None;
+                }
+                Some(CoordInput::GiI {
+                    from: from.to_string(),
+                    channel: channel.to_string(),
+                    userhost: userhost.to_string(),
+                })
+            }
+            // gi K <from> <chan> <key>
+            Some("K") => {
+                let (Some(from), Some(channel), Some(key)) =
+                    (frame.arg(1), frame.arg(2), frame.arg(3))
+                else {
+                    return None;
+                };
+                Some(CoordInput::GiK {
+                    from: from.to_string(),
+                    channel: channel.to_string(),
+                    key: key.to_string(),
+                })
+            }
+            _ => None,
+        },
+        // mr m <to> <chan> <modestring> <targets…>
+        "mr" => {
+            let (Some(to), Some(channel)) = (frame.arg(1), frame.arg(2)) else {
+                return None;
+            };
+            if !to.eq_ignore_ascii_case(my_nick) {
+                return None;
+            }
+            let rest: Vec<&str> = frame.args.iter().skip(3).map(String::as_str).collect();
+            if rest.is_empty() {
+                return None;
+            }
+            Some(CoordInput::MrShare {
+                line: format!("MODE {channel} {}", rest.join(" ")),
+            })
+        }
+        // kl ! <dead> — the escalation announcement.
+        "kl" => {
+            if frame.arg(0) == Some("!") {
+                Some(CoordInput::KlEscalated {
+                    dead: frame
+                        .arg(1)
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(0),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A parsed fleet command from an `rc` frame (pure for tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RcCommand {
+    Jump(String),
+    Release(String),
+    Who(String),
+    Status,
+    Say(String),
+    Unknown(String),
+}
+
+/// Parse the command text of an `rc` frame.
+fn parse_rc(text: &str) -> RcCommand {
+    let mut words = text.split_ascii_whitespace();
+    let head = words.next().unwrap_or_default();
+    let rest: Vec<&str> = words.collect();
+    match head {
+        "jump" | "server" => match rest.first() {
+            Some(server) => RcCommand::Jump((*server).to_string()),
+            None => RcCommand::Unknown("jump needs a server".to_string()),
+        },
+        "release" | "rn" => RcCommand::Release(
+            rest.first()
+                .map(|nick| (*nick).to_string())
+                .unwrap_or_default(),
+        ),
+        "who" => match rest.first() {
+            Some(channel) => RcCommand::Who((*channel).to_string()),
+            None => RcCommand::Unknown("who needs a channel".to_string()),
+        },
+        "status" => RcCommand::Status,
+        "say" => RcCommand::Say(rest.join(" ")),
+        other if !other.is_empty() => RcCommand::Unknown(other.to_string()),
+        _ => RcCommand::Unknown(String::new()),
+    }
+}
+
+/// Apply one engine action: queue the line, log, or translate a
+/// coordination event onto the tandem bridge.
+async fn apply_action(
+    nick: &str,
+    action: egregore_channels::engine::Action,
+    irc_handle: &egregore_irc::client::ClientHandle,
+    to_hub: &tokio::sync::mpsc::Sender<Frame>,
+) {
+    match action {
+        egregore_channels::engine::Action::Send { dest, line } => {
+            eprintln!("egregore: irc `{nick}` engine[{dest}]: {line}");
+            irc_handle.send(egregore_irc::client::Command::Send(
+                map_engine_dest(dest),
+                line,
+            ));
+        }
+        egregore_channels::engine::Action::Log(text) => {
+            eprintln!("egregore: irc `{nick}` engine: {text}");
+        }
+        egregore_channels::engine::Action::Coord(event) => {
+            if let Some(frame) = encode_coord_event(nick, &event) {
+                eprintln!("egregore: irc `{nick}` coord → {}", frame.render());
+                let _ = to_hub.send(frame).await;
+            }
+        }
+    }
+}
+
+/// Execute an `rc` fleet-command frame addressed to us
+/// (`rc <origin> cmd@<bot> <text…>`); replies ride the `c` partyline
+/// relay back to the web console.
+async fn execute_rc(
+    nick: &str,
+    frame: &Frame,
+    irc_handle: &egregore_irc::client::ClientHandle,
+    to_hub: &tokio::sync::mpsc::Sender<Frame>,
+    engine: &egregore_channels::engine::Engine,
+) {
+    let origin = frame.arg(0).unwrap_or("hub").to_string();
+    let target = frame.arg(1).unwrap_or_default();
+    let Some(bot) = target.strip_prefix("cmd@") else {
+        return;
+    };
+    if !bot.eq_ignore_ascii_case(nick) {
+        return;
+    }
+    let text = frame
+        .args
+        .iter()
+        .skip(2)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reply = |text: String| Frame::from_args("c", vec![format!("rc[{origin}]: {text}")]);
+    match parse_rc(&text) {
+        RcCommand::Jump(server) => {
+            eprintln!("egregore: irc `{nick}` rc jump {server} (from {origin})");
+            irc_handle.send(egregore_irc::client::Command::Jump(server.clone()));
+            let _ = to_hub
+                .send(reply(format!("{nick}: jumping to {server}")))
+                .await;
+        }
+        RcCommand::Release(held) => {
+            let nick_arg = if held.is_empty() {
+                nick.to_string()
+            } else {
+                held
+            };
+            eprintln!("egregore: irc `{nick}` rc release {nick_arg} (from {origin})");
+            irc_handle.send(egregore_irc::client::Command::Release(nick_arg.clone()));
+            let _ = to_hub
+                .send(reply(format!("{nick}: releasing {nick_arg}")))
+                .await;
+        }
+        RcCommand::Who(channel) => {
+            eprintln!("egregore: irc `{nick}` rc who {channel} (from {origin})");
+            irc_handle.send(egregore_irc::client::Command::Who(channel.clone()));
+            let _ = to_hub
+                .send(reply(format!("{nick}: WHO {channel} queued")))
+                .await;
+        }
+        RcCommand::Status => {
+            let _ = to_hub
+                .send(reply(format!("{nick}: {}", engine.status_line())))
+                .await;
+        }
+        RcCommand::Say(text) if !text.is_empty() => {
+            let _ = to_hub.send(reply(text)).await;
+        }
+        RcCommand::Say(_) => {
+            let _ = to_hub.send(reply(format!("{nick}: say needs text"))).await;
+        }
+        RcCommand::Unknown(what) => {
+            let _ = to_hub
+                .send(reply(format!("{nick}: unknown rc command `{what}`")))
+                .await;
+        }
     }
 }
 
@@ -230,6 +621,7 @@ async fn leaf_transport_loop(
     leaf_key: egregore_ssh::russh::keys::PrivateKey,
     replica: Arc<ArcSwap<StateDocument>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut bridge: LeafBridge,
 ) {
     if hubs.is_empty() {
         report_leaf_event(&LeafEvent::ConnectFailed {
@@ -272,6 +664,7 @@ async fn leaf_transport_loop(
                             identity.clone(),
                             Arc::clone(&replica),
                             &mut shutdown,
+                            &mut bridge,
                         )
                         .await;
                     }
@@ -298,7 +691,9 @@ async fn leaf_transport_loop(
 
 /// Run one tandem session: pump leaf-actor events to the runtime,
 /// assemble the full sync into the replica, apply deltas, keep the
-/// SSH session alive, return when the session ends.
+/// SSH session alive, return when the session ends. Coordination
+/// frames cross the LeafBridge in both directions; the linked-net
+/// roster (n/un/Linked) is tracked here and pushed to the engine.
 async fn drive_tandem_session(
     tandem: egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>,
     sync_channel: Option<egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>>,
@@ -306,7 +701,9 @@ async fn drive_tandem_session(
     identity: LeafIdentity,
     replica: Arc<ArcSwap<StateDocument>>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    bridge: &mut LeafBridge,
 ) {
+    let my_nick = identity.nick.clone();
     let mut session =
         egregore_botnet::leaf::run_leaf(tandem.into_stream(), identity, LeafOptions::default())
             .await;
@@ -339,6 +736,13 @@ async fn drive_tandem_session(
     // is done offering this sync). Swap only when both have arrived.
     let mut sync_sentinel_seen = false;
     let mut sync_marker_seen = false;
+    // The linked-net roster as this leaf sees it.
+    let mut net: Vec<String> = Vec::new();
+    let announce_net = |net: &[String], from_hub: &tokio::sync::mpsc::Sender<CoordSignal>| {
+        let bots = net.to_vec();
+        from_hub.try_send(CoordSignal::NetBots(bots))
+    };
+    let _ = announce_net(std::slice::from_ref(&my_nick), &bridge.from_hub);
 
     loop {
         tokio::select! {
@@ -362,6 +766,11 @@ async fn drive_tandem_session(
                         detail: err.to_string(),
                     });
                     break;
+                }
+            }
+            frame = bridge.to_hub.recv() => {
+                if let Some(frame) = frame {
+                    let _ = session.outbound.send(frame).await;
                 }
             }
             bytes = sync_rx.recv() => {
@@ -388,6 +797,52 @@ async fn drive_tandem_session(
                                 if frame.code == "s" && frame.arg(0) == Some("!")
                         ) {
                             sync_marker_seen = true;
+                        }
+                        // Net roster + coordination routing.
+                        match &event {
+                            LeafTandemEvent::Linked {
+                                hub_nick,
+                                known_bots,
+                                ..
+                            } => {
+                                net.clear();
+                                net.push(my_nick.clone());
+                                net.push(hub_nick.clone());
+                                for bot in known_bots {
+                                    if !net.iter().any(|n| n.eq_ignore_ascii_case(bot)) {
+                                        net.push(bot.clone());
+                                    }
+                                }
+                                let _ = announce_net(&net, &bridge.from_hub);
+                            }
+                            LeafTandemEvent::Frame(frame) => match frame.code.as_str() {
+                                "n" => {
+                                    if let Some((nick, _via)) = frame.as_new_bot() {
+                                        if !nick.eq_ignore_ascii_case(&my_nick)
+                                            && !net.iter().any(|n| n.eq_ignore_ascii_case(&nick))
+                                        {
+                                            net.push(nick);
+                                            let _ = announce_net(&net, &bridge.from_hub);
+                                        }
+                                    }
+                                }
+                                "un" => {
+                                    if let Some(nick) = frame.args.first() {
+                                        net.retain(|n| !n.eq_ignore_ascii_case(nick));
+                                        let _ = announce_net(&net, &bridge.from_hub);
+                                    }
+                                }
+                                "gi" | "mr" | "kl" | "aw" | "rc" => {
+                                    let _ = bridge
+                                        .from_hub
+                                        .try_send(CoordSignal::Frame((**frame).clone()));
+                                }
+                                _ => {}
+                            },
+                            LeafTandemEvent::Unlinked { .. } => {
+                                let _ = announce_net(&[], &bridge.from_hub);
+                            }
+                            _ => {}
                         }
                         handle_leaf_tandem_event(
                             &hub_name, &session, &replica, &mut assembler, &event,
@@ -921,7 +1376,9 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
                 HubTandemEvent::BotUp { .. }
                 | HubTandemEvent::BotDown { .. }
                 | HubTandemEvent::Displaced { .. } => true,
-                HubTandemEvent::Frame { frame, .. } => frame.code == "s",
+                // `s` = replication, `kl` = killed-bot reports for the
+                // kill-threshold escalation.
+                HubTandemEvent::Frame { frame, .. } => frame.code == "s" || frame.code == "kl",
                 _ => false,
             };
             if relevant && engine_tx.send(event).await.is_err() {
@@ -980,6 +1437,8 @@ async fn replication_engine(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut engine = SyncEngine::new();
+    // Killed-bot reports within the escalation window (kl).
+    let mut kills: HashMap<String, std::time::Instant> = HashMap::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
@@ -1039,7 +1498,15 @@ async fn replication_engine(
                         engine.forget(&nick);
                     }
                     HubTandemEvent::Frame { from, frame } => {
-                        handle_leaf_share(&actor, &sender, &mut engine, &from, *frame).await;
+                        if frame.code == "kl" {
+                            handle_kill_report(
+                                &actor, &sender, &mut engine, &mut kills, &from, &frame,
+                            )
+                            .await;
+                        } else {
+                            handle_leaf_share(&actor, &sender, &mut engine, &from, *frame)
+                                .await;
+                        }
                     }
                     _ => {}
                 }
@@ -1051,6 +1518,68 @@ async fn replication_engine(
             else => break,
         }
     }
+}
+
+/// `kl <nick>` reports: count distinct killed bots in a 60-second
+/// window; at the kill threshold apply the fleet defensive posture
+/// (`+closed +bitch +backup` on every channel), announce it on the
+/// net, and force a full resync so every leaf's policy picks the
+/// flags up.
+async fn handle_kill_report(
+    actor: &Arc<state_actor::StateActor>,
+    sender: &TandemHubSender,
+    engine: &mut SyncEngine,
+    kills: &mut HashMap<String, std::time::Instant>,
+    from: &str,
+    frame: &Frame,
+) {
+    let nick = frame.arg(0).unwrap_or(from).to_string();
+    let now = std::time::Instant::now();
+    kills.retain(|_, at| now.saturating_duration_since(*at) <= std::time::Duration::from_secs(60));
+    kills.insert(nick, now);
+    let dead = u32::try_from(kills.len()).unwrap_or(0);
+    if dead < egregore_channels::coordination::KILL_THRESHOLD {
+        return;
+    }
+    eprintln!(
+        "egregore: SECURITY: kill threshold crossed ({dead} bots in 60s) \
+         — applying +closed +bitch +backup fleet-wide"
+    );
+    let outcome = actor
+        .mutate(Box::new(|doc: &mut StateDocument| {
+            for channel in doc.channels.values_mut() {
+                channel.chanflags =
+                    egregore_channels::coordination::escalation_flags(channel.chanflags);
+            }
+            Ok(None)
+        }))
+        .await;
+    if let Err(reason) = outcome {
+        eprintln!("egregore: kill escalation mutation failed: {reason}");
+    }
+    let linked: Vec<String> = engine.linked.iter().cloned().collect();
+    for nick in &linked {
+        let _ = sender
+            .send_to(
+                nick,
+                Frame::from_args(
+                    "aw",
+                    vec![format!(
+                        "kill-threshold crossed ({dead} bots killed) — \
+                         fleet locked down (+closed +bitch +backup)"
+                    )],
+                ),
+            )
+            .await;
+        let _ = sender
+            .send_to(
+                nick,
+                Frame::from_args("kl", vec!["!".to_string(), dead.to_string()]),
+            )
+            .await;
+        maybe_start_full_sync(engine, actor, sender, nick).await;
+    }
+    kills.clear();
 }
 
 /// Start a full sync for `nick` when both its sync writer and its
@@ -1315,5 +1844,136 @@ fn report_hub_tandem_event(event: &HubTandemEvent) {
         HubTandemEvent::Rtt { nick, millis } => {
             eprintln!("egregore: bot `{nick}` RTT {millis}ms");
         }
+    }
+}
+
+#[cfg(test)]
+mod coordination_bridge_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use super::*;
+    use egregore_channels::coordination::{ChannelView, CoordEvent, CoordInput};
+
+    #[test]
+    fn rc_command_parsing() {
+        use RcCommand as R;
+        assert_eq!(
+            parse_rc("jump irc.example.net:6697"),
+            R::Jump("irc.example.net:6697".into())
+        );
+        assert_eq!(
+            parse_rc("server irc2.example.net"),
+            R::Jump("irc2.example.net".into())
+        );
+        assert_eq!(parse_rc("jump"), R::Unknown("jump needs a server".into()));
+        assert_eq!(parse_rc("release nick1"), R::Release("nick1".into()));
+        assert_eq!(parse_rc("rn"), R::Release(String::new()));
+        assert_eq!(parse_rc("who #lab"), R::Who("#lab".into()));
+        assert_eq!(parse_rc("status"), R::Status);
+        assert_eq!(parse_rc("say hello net"), R::Say("hello net".into()));
+        assert_eq!(parse_rc("bogus x"), R::Unknown("bogus".into()));
+    }
+
+    #[test]
+    fn coord_events_round_trip_through_frames() {
+        // OpRequest.
+        let event = CoordEvent::OpRequest {
+            channel: "#lab".to_string(),
+            view: ChannelView {
+                network: "EFnet".to_string(),
+                members: 42,
+                probe: "bob!b@10.0.0.1".to_string(),
+            },
+        };
+        let frame = encode_coord_event("me", &event).unwrap();
+        assert_eq!(frame.render(), "gi o me #lab EFnet 42 bob!b@10.0.0.1");
+        match decode_coord_frame("buddy", &frame) {
+            Some(CoordInput::GiO {
+                from,
+                channel,
+                view,
+            }) => {
+                assert_eq!(from, "me");
+                assert_eq!(channel, "#lab");
+                assert_eq!(view.members, 42);
+            }
+            other => panic!("bad decode: {other:?}"),
+        }
+        // Our own request echoed back is ignored.
+        assert!(decode_coord_frame("me", &frame).is_none());
+
+        // GetIn / KeyRelay / Killed / Deflag.
+        let roundtrip = |event: CoordEvent, expect: CoordInput| {
+            let frame = encode_coord_event("me", &event).unwrap();
+            assert_eq!(decode_coord_frame("buddy", &frame).unwrap(), expect);
+        };
+        roundtrip(
+            CoordEvent::GetIn {
+                channel: "#lab".to_string(),
+                userhost: "me!i@h".to_string(),
+            },
+            CoordInput::GiI {
+                from: "me".to_string(),
+                channel: "#lab".to_string(),
+                userhost: "me!i@h".to_string(),
+            },
+        );
+        roundtrip(
+            CoordEvent::KeyRelay {
+                channel: "#lab".to_string(),
+                key: "sekrit".to_string(),
+            },
+            CoordInput::GiK {
+                from: "me".to_string(),
+                channel: "#lab".to_string(),
+                key: "sekrit".to_string(),
+            },
+        );
+        assert_eq!(
+            encode_coord_event("me", &CoordEvent::Killed { nick: "b".into() })
+                .unwrap()
+                .render(),
+            "kl b"
+        );
+        assert_eq!(
+            encode_coord_event(
+                "me",
+                &CoordEvent::Deflag {
+                    channel: "#lab".into(),
+                    policy: "mdop".into()
+                }
+            )
+            .unwrap()
+            .render(),
+            "df #lab mdop"
+        );
+    }
+
+    #[test]
+    fn mr_shares_round_trip_and_targeting() {
+        let event = CoordEvent::MrShare {
+            to: "buddy".to_string(),
+            channel: "#lab".to_string(),
+            line: "MODE #lab +oo v1 v2".to_string(),
+        };
+        let frame = encode_coord_event("me", &event).unwrap();
+        assert_eq!(frame.render(), "mr m buddy #lab +oo v1 v2");
+        // The addressee decodes the MODE line; everyone else ignores.
+        assert_eq!(
+            decode_coord_frame("buddy", &frame),
+            Some(CoordInput::MrShare {
+                line: "MODE #lab +oo v1 v2".to_string()
+            })
+        );
+        assert!(decode_coord_frame("other", &frame).is_none());
+    }
+
+    #[test]
+    fn kl_escalation_frame_decodes() {
+        let frame = Frame::from_args("kl", vec!["!".to_string(), "3".to_string()]);
+        assert_eq!(
+            decode_coord_frame("me", &frame),
+            Some(CoordInput::KlEscalated { dead: 3 })
+        );
     }
 }

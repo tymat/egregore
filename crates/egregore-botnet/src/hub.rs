@@ -24,8 +24,12 @@ const HUB_PING_INTERVAL: Duration = Duration::from_secs(30);
 const ALERT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Console/log frames are relayed to every other link in addition to
-/// being delivered to the hub runtime.
-const BROADCAST_CODES: [&str; 9] = ["a", "aw", "c", "ct", "i", "j", "lo", "nc", "pt"];
+/// being delivered to the hub runtime. Coordination frames (`gi`
+/// requests, `mr` shares, `df` deflags) ride the same relay: leaves
+/// speak to the whole net and responders self-elect.
+const BROADCAST_CODES: [&str; 12] = [
+    "a", "aw", "c", "ct", "df", "gi", "i", "j", "lo", "mr", "nc", "pt",
+];
 
 /// Hub identity/version announced to links.
 #[derive(Debug, Clone)]

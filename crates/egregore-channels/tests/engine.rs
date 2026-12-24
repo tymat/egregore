@@ -3,7 +3,12 @@
 //! exemptions, lockdown, netsplit handling, and hostile-event
 //! resilience.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use std::time::{Duration, Instant};
 
@@ -982,4 +987,397 @@ fn mass_deop_detection_kicks() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Coordination bridge (add-bot-coordination)
+// ---------------------------------------------------------------------
+
+use egregore_channels::coordination::{ChannelView, CookieCheck, CoordEvent, CoordInput};
+use egregore_channels::engine::Member;
+
+/// A channel member entry for direct runtime inserts.
+fn member(opped: bool) -> Member {
+    Member {
+        user: "ident".to_string(),
+        host: "member.host".to_string(),
+        opped,
+        ..Default::default()
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[test]
+fn gi_o_grants_ops_with_verifiable_cookie() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    engine.set_network("EFnet");
+    engine.set_cookie_key("#lab", "42424242424242424242424242424242");
+    joined(&mut engine, &doc, "req", "req.host", now);
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+        runtime.active = true;
+    }
+    let actions = engine.on_coordination(
+        CoordInput::GiO {
+            from: "req".to_string(),
+            channel: "#lab".to_string(),
+            view: ChannelView {
+                network: "EFnet".to_string(),
+                members: 1,
+                probe: "req!ident@req.host".to_string(),
+            },
+        },
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    let op_line = lines
+        .iter()
+        .find(|l| l.starts_with("MODE #lab +o req -b "))
+        .unwrap_or_else(|| panic!("no cookie op line: {lines:?}"));
+    let wire = op_line.rsplit(' ').next().unwrap_or_default();
+    assert!(
+        matches!(
+            egregore_channels::coordination::verify_cookie(wire, &[0x42; 16], now_unix(), None),
+            CookieCheck::Ok(_)
+        ),
+        "forged cookie must verify: {op_line}"
+    );
+}
+
+#[test]
+fn gi_o_refuses_on_mismatch() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    engine.set_network("EFnet");
+    joined(&mut engine, &doc, "req", "req.host", now);
+    engine.runtime_mut("#lab").me_op = true;
+    // Probe mismatch (hijack suspicion → deflag).
+    let actions = engine.on_coordination(
+        CoordInput::GiO {
+            from: "req".to_string(),
+            channel: "#lab".to_string(),
+            view: ChannelView {
+                network: "EFnet".to_string(),
+                members: 1,
+                probe: "req!ident@evil.host".to_string(),
+            },
+        },
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions)
+            .iter()
+            .any(|l| l.starts_with("MODE")),
+        "no op on probe mismatch: {actions:?}"
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Coord(CoordEvent::Deflag { policy, .. }) if policy == "hijack"
+    )));
+    // Network mismatch: refused, no deflag.
+    let actions = engine.on_coordination(
+        CoordInput::GiO {
+            from: "req".to_string(),
+            channel: "#lab".to_string(),
+            view: ChannelView {
+                network: "DALnet".to_string(),
+                members: 1,
+                probe: "req!ident@req.host".to_string(),
+            },
+        },
+        &doc,
+        now,
+    );
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn gi_i_elected_responder_assists() {
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("key".to_string(), "sekrit".to_string());
+    let now = Instant::now();
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    engine.set_net_bots(vec!["me".to_string(), "buddy".to_string()]);
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+        runtime.active = true;
+        runtime.members.insert("buddy".to_string(), member(true));
+        runtime.live_bans.push("*!*@locked.host".to_string());
+    }
+    let actions = engine.on_coordination(
+        CoordInput::GiI {
+            from: "stranger".to_string(),
+            channel: "#lab".to_string(),
+            userhost: "stranger!ident@locked.host".to_string(),
+        },
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(lines.contains(&"MODE #lab -b *!*@locked.host"), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("MODE #lab +l ")),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&"INVITE stranger #lab"), "{lines:?}");
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Coord(CoordEvent::KeyRelay { key, .. }) if key == "sekrit"
+    )));
+}
+
+#[test]
+fn kill_of_net_bot_reports_to_hub() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    engine.set_net_bots(vec!["me".to_string(), "buddy".to_string()]);
+    let message = egregore_irc::line::parse_line(":op!i@h KILL buddy :killed").unwrap();
+    let actions = engine.on_irc_message(&message, &doc, now);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Coord(CoordEvent::Killed { nick }) if nick == "buddy"
+    )));
+    // A stranger's kill is not ours to report.
+    let message = egregore_irc::line::parse_line(":op!i@h KILL stranger :killed").unwrap();
+    assert!(engine.on_irc_message(&message, &doc, now).is_empty());
+}
+
+#[test]
+fn massdeop_recovery_reops_net_bots_via_mr() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    engine.set_net_bots(vec![
+        "me".to_string(),
+        "buddy".to_string(),
+        "v1".to_string(),
+        "v2".to_string(),
+        "v3".to_string(),
+    ]);
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+        runtime.active = true;
+        runtime.members.insert("buddy".to_string(), member(true));
+        runtime.members.insert("v1".to_string(), member(false));
+        runtime.members.insert("v2".to_string(), member(false));
+        runtime.members.insert("v3".to_string(), member(false));
+    }
+    for victim in ["v1", "v2", "v3"] {
+        let actions = engine.on_mode(
+            "#lab",
+            "takeover",
+            &["#lab".to_string(), "-o".to_string(), victim.to_string()],
+            &doc,
+            now,
+        );
+        if victim == "v3" {
+            // The deopped net bot is re-opped via an mr share routed
+            // to the opped executor (buddy — we are not in the
+            // member map, so no local share).
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    Action::Coord(CoordEvent::MrShare { to, line, .. })
+                        if to == "buddy" && line == "MODE #lab +o v3"
+                )),
+                "{actions:?}"
+            );
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::Coord(CoordEvent::Deflag { policy, .. }) if policy == "mdop"
+            )));
+        }
+    }
+}
+
+#[test]
+fn deop_of_me_requests_ops_rate_limited() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    engine.set_network("EFnet");
+    joined(&mut engine, &doc, "friend", "friend.host", now);
+    let count_requests = |actions: &[Action]| -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Coord(CoordEvent::OpRequest { .. })))
+            .count()
+    };
+    let mut total = 0;
+    for _ in 0..3 {
+        let actions = engine.on_mode(
+            "#lab",
+            "takeover",
+            &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+            &doc,
+            now,
+        );
+        total += count_requests(&actions);
+    }
+    // op-requests gate: 2 per 5s — the third deop is silent.
+    assert_eq!(total, 2);
+    // The request carries our anti-hijack view.
+    let actions = engine.on_mode(
+        "#lab",
+        "takeover",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let _ = actions;
+    engine.set_lag(16);
+    // Past the lag threshold with a fresh window: suppressed.
+    let later = now + Duration::from_secs(6);
+    let actions = engine.on_mode(
+        "#lab",
+        "takeover",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        later,
+    );
+    assert_eq!(count_requests(&actions), 0, "lag-suppressed");
+}
+
+#[test]
+fn op_request_view_matches_members() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    engine.set_network("EFnet");
+    joined(&mut engine, &doc, "friend", "friend.host", now);
+    let actions = engine.on_mode(
+        "#lab",
+        "takeover",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let view = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Coord(CoordEvent::OpRequest { view, .. }) => Some(view.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no op request: {actions:?}"));
+    assert_eq!(view.network, "EFnet");
+    assert_eq!(view.members, 1);
+    assert_eq!(view.probe, "friend!ident@friend.host");
+}
+
+#[test]
+fn mr_share_executes_mode_lines_only() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    let actions = engine.on_coordination(
+        CoordInput::MrShare {
+            line: "MODE #lab +o v1".to_string(),
+        },
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["MODE #lab +o v1"]);
+    // A non-MODE share is refused (never a contradictory loop).
+    let actions = engine.on_coordination(
+        CoordInput::MrShare {
+            line: "PRIVMSG #lab hi".to_string(),
+        },
+        &doc,
+        now,
+    );
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn lockout_numerics_request_get_in() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    engine.set_my_userhost("me!ident@me.host");
+    let message =
+        egregore_irc::line::parse_line(":irc.example.net 471 me #lab :Cannot join channel (+l)")
+            .unwrap();
+    let actions = engine.on_irc_message(&message, &doc, now);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Coord(CoordEvent::GetIn { channel, userhost })
+            if channel == "#lab" && userhost == "me!ident@me.host"
+    )));
+    // Unknown channels are ignored.
+    let message =
+        egregore_irc::line::parse_line(":irc.example.net 473 me #other :Cannot join channel (+i)")
+            .unwrap();
+    assert!(engine.on_irc_message(&message, &doc, now).is_empty());
+}
+
+#[test]
+fn gi_k_stores_key_and_rejoins() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    let actions = engine.on_coordination(
+        CoordInput::GiK {
+            from: "buddy".to_string(),
+            channel: "#lab".to_string(),
+            key: "sekrit".to_string(),
+        },
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["JOIN #lab sekrit"]);
+}
+
+#[test]
+fn kl_escalation_announcement_logged() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    let actions = engine.on_coordination(CoordInput::KlEscalated { dead: 3 }, &doc, now);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Log(text) if text.contains("KILL THRESHOLD")
+    )));
+}
+
+#[test]
+fn net_bots_drive_role_division() {
+    let mut engine = Engine::new("me");
+    // Single-bot fallback: we hold everything.
+    assert!(engine.holds_role(egregore_channels::coordination::Role::Kick));
+    // In a net, only the kick-role holders hold Kick.
+    engine.set_net_bots(vec![
+        "me".to_string(),
+        "buddy".to_string(),
+        "third".to_string(),
+    ]);
+    assert!(engine.holds_role(egregore_channels::coordination::Role::Kick));
+    engine.set_net_bots(vec![
+        "alpha".to_string(),
+        "buddy".to_string(),
+        "third".to_string(),
+    ]);
+    assert!(!engine.holds_role(egregore_channels::coordination::Role::Kick));
+    // Empty roster = single-bot again.
+    engine.set_net_bots(Vec::new());
+    assert!(engine.holds_role(egregore_channels::coordination::Role::Kick));
+    assert!(engine.status_line().contains("netbots=1"));
 }

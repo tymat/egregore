@@ -211,11 +211,9 @@ pub fn verify_cookie(
     if hashes.len() % 2 != 0 {
         return CookieCheck::BadFormat;
     }
-    let hash_bytes = hashes.as_bytes();
-    for pair in hash_bytes.chunks_exact(2) {
-        let hi = pair.first().and_then(|c| (*c as char).to_digit(16));
-        let lo = pair.get(1).and_then(|c| (*c as char).to_digit(16));
-        match (hi, lo) {
+    let (pairs, _remainder) = hashes.as_bytes().as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
             (Some(hi), Some(lo)) => nick_hashes.push(((hi << 4) | lo) as u8),
             _ => return CookieCheck::BadFormat,
         }
@@ -256,11 +254,10 @@ fn hex_32(text: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    let mut pairs = bytes.chunks_exact(2);
-    for slot in out.iter_mut() {
-        let pair = pairs.next()?;
-        let hi = (pair.first().copied().unwrap_or(0) as char).to_digit(16)?;
-        let lo = (pair.get(1).copied().unwrap_or(0) as char).to_digit(16)?;
+    let (pairs, _remainder) = bytes.as_chunks::<2>();
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs.iter()) {
+        let hi = (hi as char).to_digit(16)?;
+        let lo = (lo as char).to_digit(16)?;
         *slot = ((hi << 4) | lo) as u8;
     }
     Some(out)
@@ -454,7 +451,82 @@ pub fn lag_suppressed(lag_secs: u32, threshold: u32) -> bool {
     lag_secs > threshold
 }
 
-/// The `op-requests` rate limiter (default 3 per 30s).
+// ---------------------------------------------------------------------
+// Coordination bridge vocabulary
+// ---------------------------------------------------------------------
+
+/// Wraith defaults that ride the tandem bridge: `op-requests` is a
+/// 2-per-5s rate on asking for ops, `op-bots` caps how many bots are
+/// asked per request, `in-bots` is the expected get-in responder
+/// count (probabilistic election target), `lag-threshold` suppresses
+/// op requests on laggy links, and roles rebalance every 10s.
+pub const OP_REQUESTS_MAX: u32 = 2;
+pub const OP_REQUESTS_WINDOW: Duration = Duration::from_secs(5);
+pub const OP_BOTS: u32 = 1;
+pub const IN_BOTS: u32 = 2;
+pub const LAG_THRESHOLD: u32 = 15;
+pub const REBALANCE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Engine → driver: a coordination occurrence the leaf runtime
+/// translates into a tandem frame (or a local share) — defined here
+/// so the engine stays independent of the botnet crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoordEvent {
+    /// `gi o <chan> <net> <members> <probe>` — ask the net for ops
+    /// (our channel view attached for anti-hijack verification).
+    OpRequest { channel: String, view: ChannelView },
+    /// `gi i <chan> <userhost>` — get-in request for a locked channel.
+    GetIn { channel: String, userhost: String },
+    /// `gi K <chan> <key>` — key relay to a bot that requested
+    /// get-in.
+    KeyRelay { channel: String, key: String },
+    /// `mr <chan> <line>` — one mass-mode share destined for another
+    /// bot (our own share is a local `Action::Send`).
+    MrShare {
+        to: String,
+        channel: String,
+        line: String,
+    },
+    /// `kl <nick>` — a fleet bot was KILLed; the hub counts toward
+    /// the kill-threshold escalation.
+    Killed { nick: String },
+    /// `df <chan> <policy>` — deflag recommendation (mdop/mop/
+    /// cookie-failure policy name) routed through the hub.
+    Deflag { channel: String, policy: String },
+}
+
+/// Driver → engine: a coordination message decoded from a tandem
+/// frame, ready for the engine's decision logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoordInput {
+    /// `gi o` from `from` with their channel view.
+    GiO {
+        from: String,
+        channel: String,
+        view: ChannelView,
+    },
+    /// `gi i` from `from` (their userhost attached so bans can be
+    /// matched).
+    GiI {
+        from: String,
+        channel: String,
+        userhost: String,
+    },
+    /// `gi K` from `from`: the channel key for our pending re-entry.
+    GiK {
+        from: String,
+        channel: String,
+        key: String,
+    },
+    /// `mr` share addressed to us: execute this MODE line.
+    MrShare { line: String },
+    /// The hub crossed the kill threshold and locked the fleet down
+    /// (the new flags arrive via the state delta; this is the
+    /// announcement).
+    KlEscalated { dead: u32 },
+}
+
+/// The `op-requests` rate limiter (wraith default 2 per 5s).
 pub struct OpRequestGate {
     window: Duration,
     max: u32,

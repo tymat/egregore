@@ -26,6 +26,9 @@ pub enum Action {
     Send { dest: &'static str, line: String },
     /// Log a diagnostic (rate-limited by the driver).
     Log(String),
+    /// A coordination occurrence: the leaf driver translates it into
+    /// tandem frames (gi/mr/kl/df) on the botnet bridge.
+    Coord(crate::coordination::CoordEvent),
 }
 
 /// One channel member as seen on IRC.
@@ -80,8 +83,9 @@ impl ChannelRuntime {
 }
 
 /// Random source (bitch-method randomization); injectable for
-/// deterministic tests.
-pub trait Rng: Send {
+/// deterministic tests. `Sync` so `&Engine` stays sendable across
+/// awaits in async drivers.
+pub trait Rng: Send + Sync {
     /// Uniform 0..=max.
     fn below(&mut self, max: u32) -> u32;
 }
@@ -131,10 +135,27 @@ pub struct Engine {
     /// Per-channel cookie keys (hex, from the `cookie-key`
     /// setting — absent ⇒ fastop behavior).
     cookie_keys: HashMap<String, Vec<u8>>,
+    /// Cookie forgers per channel (the forge side of the same key).
+    forgers: HashMap<String, crate::coordination::CookieForger>,
     /// Last verified cookie counter per opping bot (replay guard).
     cookie_counters: HashMap<String, u32>,
     /// Mass deop/op trackers per channel.
     mass: HashMap<String, crate::coordination::MassTracker>,
+    /// The IRC network name from registration (gi verification).
+    network: Option<String>,
+    /// Observed link lag in seconds (op-request suppression).
+    lag_secs: u32,
+    /// Our own nick!user@host once observed (get-in requests).
+    my_userhost: Option<String>,
+    /// `op-requests` gates per channel (2 per 5s, wraith default).
+    op_gates: HashMap<String, crate::coordination::OpRequestGate>,
+    /// The linked net (link order; ourselves included by the driver).
+    net_bots: Vec<String>,
+    /// Role division over the net (10s rebalance cadence).
+    roles: crate::coordination::RoleTable,
+    last_rebalance: Option<Instant>,
+    /// Keys relayed via `gi K` for pending re-entries.
+    join_keys: HashMap<String, String>,
 }
 
 impl Engine {
@@ -146,8 +167,17 @@ impl Engine {
             invite_count: 0,
             last_invite: None,
             cookie_keys: HashMap::new(),
+            forgers: HashMap::new(),
             cookie_counters: HashMap::new(),
             mass: HashMap::new(),
+            network: None,
+            lag_secs: 0,
+            my_userhost: None,
+            op_gates: HashMap::new(),
+            net_bots: Vec::new(),
+            roles: crate::coordination::RoleTable::default(),
+            last_rebalance: None,
+            join_keys: HashMap::new(),
         }
     }
 
@@ -155,6 +185,107 @@ impl Engine {
     pub fn with_rng(mut self, rng: Box<dyn Rng>) -> Self {
         self.rng = rng;
         self
+    }
+
+    /// The registered network name (gi verification compares it).
+    pub fn set_network(&mut self, network: &str) {
+        self.network = Some(network.to_string());
+    }
+
+    /// Observed link lag (op requests are suppressed past the
+    /// lag threshold).
+    pub fn set_lag(&mut self, secs: u32) {
+        self.lag_secs = secs;
+    }
+
+    /// Our own nick!user@host once seen on the wire (get-in
+    /// requests carry it so responders can match bans).
+    pub fn set_my_userhost(&mut self, userhost: &str) {
+        self.my_userhost = Some(userhost.to_string());
+    }
+
+    /// The linked net changed (link/unlink/relink): rebuild the role
+    /// table. The driver includes ourselves; an empty list drops the
+    /// engine back to single-bot behavior (we hold every role).
+    pub fn set_net_bots(&mut self, bots: Vec<String>) {
+        let bots = if bots.is_empty() {
+            vec![self.my_nick.clone()]
+        } else {
+            bots
+        };
+        let changed = bots.len() != self.net_bots.len()
+            || bots
+                .iter()
+                .zip(self.net_bots.iter())
+                .any(|(a, b)| !a.eq_ignore_ascii_case(b));
+        if !changed {
+            return;
+        }
+        self.net_bots = bots.clone();
+        self.roles.rebalance(&bots);
+        // Replay counters are cleared on link (fresh trust).
+        self.cookie_counters.clear();
+    }
+
+    /// Whether we hold `role` under the current net division of
+    /// labor (single-bot nets hold everything).
+    pub fn holds_role(&self, role: crate::coordination::Role) -> bool {
+        if self.net_bots.is_empty() {
+            return true;
+        }
+        self.roles.has(&self.my_nick, role)
+    }
+
+    /// Cookie replay counters cleared (session relink).
+    pub fn clear_cookie_counters(&mut self) {
+        self.cookie_counters.clear();
+    }
+
+    /// Whether `nick` is one of the linked net bots.
+    fn is_net_bot(&self, nick: &str) -> bool {
+        self.net_bots
+            .iter()
+            .any(|bot| bot.eq_ignore_ascii_case(nick))
+    }
+
+    /// The opped member nicks of a channel (snapshot — used where a
+    /// `&mut self` runtime borrow would collide with net_bots).
+    fn opped_nicks(&mut self, channel: &str) -> Vec<String> {
+        self.runtime(channel)
+            .members
+            .iter()
+            .filter(|(_, member)| member.opped)
+            .map(|(nick, _)| nick.clone())
+            .collect()
+    }
+
+    /// A one-line fleet status (the `rc status` reply).
+    pub fn status_line(&self) -> String {
+        let active = self
+            .channels
+            .values()
+            .filter(|runtime| runtime.active)
+            .count();
+        let opped = self
+            .channels
+            .values()
+            .filter(|runtime| runtime.me_op)
+            .count();
+        let members: usize = self
+            .channels
+            .values()
+            .map(|runtime| runtime.members.len())
+            .sum();
+        format!(
+            "net={} channels={} active={} opped={} members={} lag={}s netbots={}",
+            self.network.as_deref().unwrap_or("?"),
+            self.channels.len(),
+            active,
+            opped,
+            members,
+            self.lag_secs,
+            self.net_bots.len()
+        )
     }
 
     fn runtime(&mut self, key: &str) -> &mut ChannelRuntime {
@@ -513,7 +644,7 @@ impl Engine {
         adding: bool,
         policy: &Channel,
         doc: &StateDocument,
-        _now: Instant,
+        now: Instant,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         if target.eq_ignore_ascii_case(&self.my_nick) {
@@ -555,6 +686,12 @@ impl Engine {
                 actions.push(Action::Log(format!(
                     "{channel}: deopped by {source} — revenge={revenge}"
                 )));
+                // Ask the net for ops (rate-limited `gi o`): another
+                // opped bot verifies our view and re-ops us with a
+                // cookie.
+                if let Some(request) = self.request_ops(channel, now) {
+                    actions.push(request);
+                }
             }
             return actions;
         }
@@ -868,11 +1005,30 @@ impl Engine {
     // Sweeps
     // -----------------------------------------------------------------
 
-    /// The 60-second sweep: expire masks (dynamicbans), purge
-    /// split-retained members past wait-split, expire lockdowns.
+    /// The periodic sweep: expire masks (dynamicbans), purge
+    /// split-retained members past wait-split, expire lockdowns,
+    /// rebalance roles (10s cadence), and retry op requests on
+    /// unopped channels we should be managing.
     pub fn sweep(&mut self, doc: &StateDocument, now: Instant) -> Vec<Action> {
-        let actions = Vec::new();
+        let mut actions = Vec::new();
         let wait_split = std::time::Duration::from_secs(1000);
+        // Role rebalance cadence (membership changes rebalance
+        // immediately in set_net_bots; this catches drift).
+        let due = match self.last_rebalance {
+            None => true,
+            Some(last) => {
+                now.saturating_duration_since(last) >= crate::coordination::REBALANCE_INTERVAL
+            }
+        };
+        if due {
+            let bots = if self.net_bots.is_empty() {
+                vec![self.my_nick.clone()]
+            } else {
+                self.net_bots.clone()
+            };
+            self.roles.rebalance(&bots);
+            self.last_rebalance = Some(now);
+        }
         let keys: Vec<String> = self.channels.keys().cloned().collect();
         for key in keys {
             if Self::policy(doc, &key).is_none() {
@@ -895,6 +1051,20 @@ impl Engine {
                     runtime.split_members = runtime.split_members.saturating_sub(1);
                 }
             }
+            // Op-request retry: an active, managed channel where we
+            // lost ops asks the net (rate- and lag-gated).
+            let needs_ops = self
+                .channels
+                .get(&key)
+                .map(|runtime| runtime.active && !runtime.me_op && !runtime.members.is_empty())
+                .unwrap_or(false);
+            if needs_ops {
+                if let Some(channel_name) = self.channels.get(&key).map(|r| r.key.clone()) {
+                    if let Some(request) = self.request_ops(&channel_name, now) {
+                        actions.push(request);
+                    }
+                }
+            }
         }
         actions
     }
@@ -902,6 +1072,54 @@ impl Engine {
     // -----------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------
+
+    /// Our anti-hijack view of a channel for `gi o`: the network, the
+    /// non-split member count, and a random non-split member's
+    /// nick!user@host (the shared probe).
+    fn channel_view(&mut self, channel: &str) -> Option<crate::coordination::ChannelView> {
+        let runtime = self.runtime(channel);
+        let candidates: Vec<String> = runtime
+            .members
+            .iter()
+            .filter(|(_, member)| member.split_since.is_none())
+            .map(|(nick, member)| member.userhost(nick))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let pick = self
+            .rng
+            .below(u32::try_from(candidates.len()).unwrap_or(u32::MAX));
+        let probe = candidates.get(pick as usize).cloned().unwrap_or_default();
+        Some(crate::coordination::ChannelView {
+            network: self.network.clone().unwrap_or_default(),
+            members: u32::try_from(candidates.len()).unwrap_or(0),
+            probe,
+        })
+    }
+
+    /// Ask the net for ops on `channel` — rate-limited by the
+    /// `op-requests` gate (wraith 2 per 5s) and lag-suppressed.
+    fn request_ops(&mut self, channel: &str, now: Instant) -> Option<Action> {
+        if crate::coordination::lag_suppressed(self.lag_secs, crate::coordination::LAG_THRESHOLD) {
+            return None;
+        }
+        let key = channel.to_ascii_lowercase();
+        let gate = self.op_gates.entry(key).or_insert_with(|| {
+            crate::coordination::OpRequestGate::new(
+                crate::coordination::OP_REQUESTS_MAX,
+                crate::coordination::OP_REQUESTS_WINDOW,
+            )
+        });
+        if !gate.allow(now) {
+            return None;
+        }
+        let view = self.channel_view(channel)?;
+        Some(Action::Coord(crate::coordination::CoordEvent::OpRequest {
+            channel: channel.to_string(),
+            view,
+        }))
+    }
 
     fn recompute_limit(&mut self, channel: &str, doc: &StateDocument) {
         let Some(policy) = Self::policy(doc, channel) else {
@@ -945,6 +1163,14 @@ impl Engine {
                     .any(|pattern| mask::wild_match(pattern, userhost))
             })
             .cloned()
+    }
+
+    /// Whether a bare nick belongs to a bot user record (KILL
+    /// victims arrive as nicks, not userhosts).
+    fn is_bot_nick(doc: &StateDocument, nick: &str) -> bool {
+        doc.users
+            .values()
+            .any(|record| record.bot && record.nicks.iter().any(|n| n.eq_ignore_ascii_case(nick)))
     }
 
     /// Channel-op access (per-channel +o or global master+).
@@ -1105,8 +1331,10 @@ impl Engine {
         if !adding_ops {
             return actions;
         }
-        // The cookie is the param following the -b group.
+        // Walk the params: collect the opped nicks and the cookie
+        // (the param of the -b group).
         let mut cookie_wire = None;
+        let mut opped: Vec<String> = Vec::new();
         let mut params = args.iter().skip(2);
         let mut adding = true;
         for c in modestring.chars() {
@@ -1116,7 +1344,16 @@ impl Engine {
                 'b' if !adding => {
                     cookie_wire = params.next().cloned();
                 }
-                'o' | 'v' | 'k' | 'e' | 'I' | 'l' if adding => {
+                'b' if adding => {
+                    // +b takes a mask param too.
+                    let _ = params.next();
+                }
+                'o' if adding => {
+                    if let Some(target) = params.next() {
+                        opped.push(target.clone());
+                    }
+                }
+                'v' | 'k' | 'e' | 'I' | 'l' if adding => {
                     let _ = params.next();
                 }
                 _ => {}
@@ -1155,25 +1392,25 @@ impl Engine {
                 actions.push(Action::Log(format!(
                     "{channel}: bad cookie format from {source}"
                 )));
-                actions.extend(self.cookie_failure(channel, source, &[], now));
+                actions.extend(self.cookie_failure(channel, source, &opped, now));
             }
             crate::coordination::CookieCheck::BadMac => {
                 actions.push(Action::Log(format!(
                     "{channel}: cookie hash mismatch from {source}"
                 )));
-                actions.extend(self.cookie_failure(channel, source, &[], now));
+                actions.extend(self.cookie_failure(channel, source, &opped, now));
             }
             crate::coordination::CookieCheck::Stale => {
                 actions.push(Action::Log(format!(
                     "{channel}: stale cookie (slack exceeded) from {source}"
                 )));
-                actions.extend(self.cookie_failure(channel, source, &[], now));
+                actions.extend(self.cookie_failure(channel, source, &opped, now));
             }
             crate::coordination::CookieCheck::Replayed => {
                 actions.push(Action::Log(format!(
                     "{channel}: cookie replay from {source}"
                 )));
-                actions.extend(self.cookie_failure(channel, source, &[], now));
+                actions.extend(self.cookie_failure(channel, source, &opped, now));
             }
         }
         actions
@@ -1181,28 +1418,49 @@ impl Engine {
 
     /// The probabilistic failure response: 1-in-2 kick of the opped
     /// client(s), 1-in-7 kick of the opper, hijack alarm when the
-    /// opper opped itself.
+    /// opper opped itself, and a deflag event for the hub.
     fn cookie_failure(
         &mut self,
         channel: &str,
         source: &str,
-        _opped: &[&str],
-        _now: Instant,
+        opped: &[String],
+        now: Instant,
     ) -> Vec<Action> {
+        let _ = now;
         let mut actions = Vec::new();
         // Hijack alarm: the source opped itself with a bad cookie.
-        if !source.is_empty() {
+        let self_opped = opped.iter().any(|nick| nick.eq_ignore_ascii_case(source));
+        if self_opped {
             actions.push(Action::Log(format!(
-                "{channel}: HIJACK ALARM — bad cookie from {source}"
+                "{channel}: HIJACK ALARM — {source} opped itself with a bad cookie"
             )));
         }
-        // 1-in-7: kick the opper.
-        if !source.is_empty() && self.rng.below(7) == 0 {
-            actions.push(Action::Send {
-                dest: "MODE_NEXT",
-                line: format!("KICK {channel} {source} :bad cookie"),
-            });
+        // 1-in-2: kick each opped client (never ourselves) — kick
+        // role holders only.
+        if self.holds_role(crate::coordination::Role::Kick) {
+            for nick in opped {
+                if nick.eq_ignore_ascii_case(&self.my_nick) || nick.is_empty() {
+                    continue;
+                }
+                if self.rng.below(2) == 0 {
+                    actions.push(Action::Send {
+                        dest: "MODE_NEXT",
+                        line: format!("KICK {channel} {nick} :bad cookie"),
+                    });
+                }
+            }
+            // 1-in-7: kick the opper.
+            if !source.is_empty() && self.rng.below(7) == 0 {
+                actions.push(Action::Send {
+                    dest: "MODE_NEXT",
+                    line: format!("KICK {channel} {source} :bad cookie"),
+                });
+            }
         }
+        actions.push(Action::Coord(crate::coordination::CoordEvent::Deflag {
+            channel: channel.to_string(),
+            policy: "cookie".to_string(),
+        }));
         actions
     }
 
@@ -1212,21 +1470,24 @@ impl Engine {
 
     /// Install a per-channel cookie key (hex). Deployed by the hub
     /// via shared state settings; absent channels run fastop-style.
+    /// The same key arms the forge side (our outbound cookies).
     pub fn set_cookie_key(&mut self, channel: &str, hex_key: &str) {
         // Hex-decode in pairs; odd tails and non-hex pairs drop.
-        let bytes: Vec<u8> = hex_key
-            .as_bytes()
-            .chunks_exact(2)
-            .filter_map(|pair| {
-                let hi = pair.first().and_then(|c| (*c as char).to_digit(16));
-                let lo = pair.get(1).and_then(|c| (*c as char).to_digit(16));
-                match (hi, lo) {
+        let (pairs, _remainder) = hex_key.as_bytes().as_chunks::<2>();
+        let bytes: Vec<u8> = pairs
+            .iter()
+            .filter_map(
+                |&[hi, lo]| match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
                     (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
                     _ => None,
-                }
-            })
+                },
+            )
             .collect();
         if !bytes.is_empty() {
+            self.forgers.insert(
+                channel.to_ascii_lowercase(),
+                crate::coordination::CookieForger::new(&bytes),
+            );
             self.cookie_keys.insert(channel.to_ascii_lowercase(), bytes);
         }
     }
@@ -1251,17 +1512,22 @@ impl Engine {
         let mut adding = true;
         let mut deops = 0u32;
         let mut ops = 0u32;
+        let mut deopped: Vec<String> = Vec::new();
+        let mut opped_victims: Vec<String> = Vec::new();
         let mut params = args.iter().skip(2);
         for c in modestring.chars() {
             match c {
                 '+' => adding = true,
                 '-' => adding = false,
                 'o' => {
-                    let _ = params.next();
-                    if adding {
-                        ops = ops.saturating_add(1);
-                    } else {
-                        deops = deops.saturating_add(1);
+                    if let Some(victim) = params.next() {
+                        if adding {
+                            ops = ops.saturating_add(1);
+                            opped_victims.push(victim.clone());
+                        } else {
+                            deops = deops.saturating_add(1);
+                            deopped.push(victim.clone());
+                        }
                     }
                 }
                 'v' | 'b' | 'k' | 'e' | 'I' | 'l' => {
@@ -1273,33 +1539,73 @@ impl Engine {
         let key = channel.to_ascii_lowercase();
         let tracker = self.mass.entry(key).or_default();
         let mut crossed = false;
-        for _ in 0..ops.max(deops) {
-            // One record per affected nick; approximate with the
-            // line count (the tracker needs distinct victims for
-            // precision — the driver feeds per-nick lines).
-            crossed = tracker.record(source, &format!("{source}-line"), now) || crossed;
+        for victim in deopped.iter().chain(opped_victims.iter()) {
+            crossed = tracker.record(source, victim, now) || crossed;
         }
         if !crossed {
             return actions;
         }
         // Protect response: kick the offender and recommend the
-        // deflag policy application hub-side.
+        // deflag policy application hub-side. Only kick-role holders
+        // perform the kick (division of labor).
         let policy_name = if deops > ops { "mdop" } else { "mop" };
         let deflag = policy
             .settings
             .get(policy_name)
             .cloned()
             .unwrap_or_else(|| "ignore".to_string());
-        actions.push(Action::Send {
-            dest: "MODE_NEXT",
-            line: format!(
-                "KICK {channel} {source} :mass{}",
-                if deops > ops { "deop" } else { "op" }
-            ),
-        });
+        if self.holds_role(crate::coordination::Role::Kick) {
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!(
+                    "KICK {channel} {source} :mass{}",
+                    if deops > ops { "deop" } else { "op" }
+                ),
+            });
+        }
         actions.push(Action::Log(format!(
             "{channel}: MASS {policy_name} by {source} — deflag={deflag}"
         )));
+        actions.push(Action::Coord(crate::coordination::CoordEvent::Deflag {
+            channel: channel.to_string(),
+            policy: policy_name.to_string(),
+        }));
+        // Mass-deop recovery: re-op the deopped fleet bots via
+        // coordinated `mr` shares, spread over the opped net bots in
+        // the channel (our own share goes straight to MODE_NEXT).
+        if policy_name == "mdop" && !self.net_bots.is_empty() {
+            let targets: Vec<String> = deopped
+                .iter()
+                .filter(|nick| self.is_net_bot(nick))
+                .cloned()
+                .collect();
+            if !targets.is_empty() {
+                let opped = self.opped_nicks(channel);
+                let executors: Vec<String> = self
+                    .net_bots
+                    .iter()
+                    .filter(|bot| opped.iter().any(|n| n.eq_ignore_ascii_case(bot)))
+                    .cloned()
+                    .collect();
+                let shares =
+                    crate::coordination::mass_mode_shares(&executors, &targets, 'o', channel, 4);
+                let my_nick = self.my_nick.clone();
+                for (bot, line) in shares {
+                    if bot.eq_ignore_ascii_case(&my_nick) {
+                        actions.push(Action::Send {
+                            dest: "MODE_NEXT",
+                            line,
+                        });
+                    } else {
+                        actions.push(Action::Coord(crate::coordination::CoordEvent::MrShare {
+                            to: bot,
+                            channel: channel.to_string(),
+                            line,
+                        }));
+                    }
+                }
+            }
+        }
         actions
     }
 }
@@ -1412,6 +1718,21 @@ impl Engine {
                 }
                 Vec::new()
             }
+            "KILL" => {
+                // :<killer> KILL <victim> :reason — a fleet bot being
+                // killed feeds the hub's kill-threshold escalation.
+                let victim = param(0);
+                if !victim.is_empty()
+                    && !victim.eq_ignore_ascii_case(&self.my_nick)
+                    && (self.is_net_bot(&victim) || Self::is_bot_nick(doc, &victim))
+                {
+                    vec![Action::Coord(crate::coordination::CoordEvent::Killed {
+                        nick: victim,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
             "MODE" => self.on_mode(&param(0), &nick, &message.params, doc, now),
             "KICK" => self.on_kick(
                 &param(0),
@@ -1424,6 +1745,37 @@ impl Engine {
             "710" => {
                 // KNOCK: <me> <channel> <user!user@host>
                 self.on_knock(&param(1), &param(2), doc)
+            }
+            // Lockout numerics: 471 full, 473 invite-only, 475
+            // banned, 476 bad key, 478? — request get-in assistance
+            // (rate-limited by the op-requests gate).
+            "471" | "473" | "475" | "476" => {
+                let channel = param(1);
+                if Self::policy(doc, &channel).is_none() {
+                    return Vec::new();
+                }
+                let userhost = match &self.my_userhost {
+                    Some(userhost) => userhost.clone(),
+                    None => self.my_nick.clone(),
+                };
+                let gate_ok = {
+                    let key = channel.to_ascii_lowercase();
+                    let gate = self.op_gates.entry(key).or_insert_with(|| {
+                        crate::coordination::OpRequestGate::new(
+                            crate::coordination::OP_REQUESTS_MAX,
+                            crate::coordination::OP_REQUESTS_WINDOW,
+                        )
+                    });
+                    gate.allow(now)
+                };
+                if gate_ok {
+                    vec![
+                        Action::Coord(crate::coordination::CoordEvent::GetIn { channel, userhost }),
+                        Action::Log("locked out — gi i requested".to_string()),
+                    ]
+                } else {
+                    Vec::new()
+                }
             }
             "INVITE" => {
                 // <me> <channel>: accept invites to channels we
@@ -1463,6 +1815,277 @@ impl Engine {
                 }
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// An inbound coordination message from the botnet bridge:
+    /// `gi` op/get-in/key requests, `mr` shares, and kill-threshold
+    /// announcements. Every path degrades to a logged decline —
+    /// never contradictory mode loops (coordination resilience).
+    pub fn on_coordination(
+        &mut self,
+        input: crate::coordination::CoordInput,
+        doc: &StateDocument,
+        _now: Instant,
+    ) -> Vec<Action> {
+        use crate::coordination::{CoordEvent, CoordInput, GiVerdict};
+        match input {
+            CoordInput::GiO {
+                from,
+                channel,
+                view,
+            } => {
+                if Self::policy(doc, &channel).is_none() {
+                    return Vec::new();
+                }
+                // Lag suppression and op-status gates.
+                if crate::coordination::lag_suppressed(
+                    self.lag_secs,
+                    crate::coordination::LAG_THRESHOLD,
+                ) {
+                    return vec![Action::Log(format!(
+                        "{channel}: gi o from {from} declined — lag {}s",
+                        self.lag_secs
+                    ))];
+                }
+                if !self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| runtime.me_op)
+                    .unwrap_or(false)
+                {
+                    return vec![Action::Log(format!(
+                        "{channel}: gi o from {from} declined — we are not opped"
+                    ))];
+                }
+                // Anti-hijack verification: their random-member probe
+                // must match the userhost we see for that nick.
+                let probe_nick = view.probe.split('!').next().unwrap_or_default();
+                let our_probe = self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .and_then(|runtime| runtime.members.get(probe_nick))
+                    .map(|member| member.userhost(probe_nick));
+                let Some(our_probe) = our_probe else {
+                    return vec![
+                        Action::Log(format!(
+                            "{channel}: gi o from {from} declined — probe {probe_nick} unknown"
+                        )),
+                        Action::Coord(CoordEvent::Deflag {
+                            channel: channel.clone(),
+                            policy: "hijack".to_string(),
+                        }),
+                    ];
+                };
+                let members = self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| {
+                        u32::try_from(
+                            runtime
+                                .members
+                                .values()
+                                .filter(|m| m.split_since.is_none())
+                                .count(),
+                        )
+                        .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                let ours = crate::coordination::ChannelView {
+                    network: self.network.clone().unwrap_or_default(),
+                    members,
+                    probe: our_probe,
+                };
+                match crate::coordination::verify_gi(&view, &ours) {
+                    GiVerdict::Grant => {
+                        // Op the requester with a cookie when a key
+                        // exists; plain +o on fastop channels.
+                        let key = channel.to_ascii_lowercase();
+                        if let Some(forger) = self.forgers.get_mut(&key) {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let (_cookie, wire) = forger.forge(&[from.as_str()], ts);
+                            vec![
+                                Action::Send {
+                                    dest: "MODE_NEXT",
+                                    line: crate::coordination::op_cookie_mode_line(
+                                        &channel,
+                                        &[from.as_str()],
+                                        &wire,
+                                    ),
+                                },
+                                Action::Log(format!(
+                                    "{channel}: gi o grant → opping {from} (cookie)"
+                                )),
+                            ]
+                        } else {
+                            vec![
+                                Action::Send {
+                                    dest: "MODE_NEXT",
+                                    line: format!("MODE {channel} +o {from}"),
+                                },
+                                Action::Log(format!(
+                                    "{channel}: gi o grant → opping {from} (fastop)"
+                                )),
+                            ]
+                        }
+                    }
+                    verdict => {
+                        let mut actions = vec![Action::Log(format!(
+                            "{channel}: gi o from {from} refused — {verdict:?}"
+                        ))];
+                        if verdict == GiVerdict::ProbeMismatch {
+                            actions.push(Action::Coord(CoordEvent::Deflag {
+                                channel,
+                                policy: "hijack".to_string(),
+                            }));
+                        }
+                        actions
+                    }
+                }
+            }
+            CoordInput::GiI {
+                from,
+                channel,
+                userhost,
+            } => {
+                let Some(policy) = Self::policy(doc, &channel) else {
+                    return Vec::new();
+                };
+                if !self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| runtime.me_op)
+                    .unwrap_or(false)
+                {
+                    return vec![Action::Log(format!(
+                        "{channel}: gi i from {from} declined — we are not opped"
+                    ))];
+                }
+                // Probabilistic responder election: with `in-bots`
+                // expected responders out of the opped net bots in
+                // the channel (ourselves included), each responds
+                // with probability in_bots/n.
+                let opped = self.opped_nicks(&channel);
+                let in_channel: Vec<String> = self
+                    .net_bots
+                    .iter()
+                    .filter(|bot| opped.iter().any(|n| n.eq_ignore_ascii_case(bot)))
+                    .cloned()
+                    .collect();
+                let n = u32::try_from(in_channel.len()).unwrap_or(0);
+                if n == 0 {
+                    return vec![Action::Log(format!(
+                        "{channel}: gi i from {from} declined — no opped net bots"
+                    ))];
+                }
+                let in_bots = crate::coordination::IN_BOTS.min(n);
+                if self.rng.below(n) >= in_bots {
+                    return vec![Action::Log(format!(
+                        "{channel}: gi i from {from} — not elected this round"
+                    ))];
+                }
+                let mut actions = Vec::new();
+                // Remove live bans matching the requester.
+                let matching: Vec<String> = self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| {
+                        runtime
+                            .live_bans
+                            .iter()
+                            .filter(|ban| mask::wild_match(ban, &userhost))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for ban in matching {
+                    actions.push(Action::Send {
+                        dest: "MODE_NEXT",
+                        line: format!("MODE {channel} -b {ban}"),
+                    });
+                }
+                // Raise the limit past the current member count.
+                let raise = policy
+                    .settings
+                    .get("limit")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(20);
+                let members = self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| runtime.members.len())
+                    .unwrap_or(0);
+                let target = (u32::try_from(members).unwrap_or(0)).saturating_add(raise);
+                actions.push(Action::Send {
+                    dest: "MODE_NEXT",
+                    line: format!("MODE {channel} +l {target}"),
+                });
+                actions.push(Action::Send {
+                    dest: "SERVER",
+                    line: format!("INVITE {from} {channel}"),
+                });
+                // Key relay when the channel runs one.
+                if let Some(key) = policy.settings.get("key") {
+                    if !key.is_empty() {
+                        actions.push(Action::Coord(CoordEvent::KeyRelay {
+                            channel: channel.clone(),
+                            key: key.clone(),
+                        }));
+                    }
+                }
+                actions.push(Action::Log(format!(
+                    "{channel}: gi i → {from} invited (bans cleared, limit raised)"
+                )));
+                actions
+            }
+            CoordInput::GiK { from, channel, key } => {
+                self.join_keys.insert(channel.to_ascii_lowercase(), key);
+                let present = self
+                    .channels
+                    .get(&channel.to_ascii_lowercase())
+                    .map(|runtime| runtime.active)
+                    .unwrap_or(false);
+                if Self::policy(doc, &channel).is_some() && !present {
+                    let key = self
+                        .join_keys
+                        .get(&channel.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_default();
+                    vec![
+                        Action::Send {
+                            dest: "SERVER",
+                            line: format!("JOIN {channel} {key}"),
+                        },
+                        Action::Log(format!("{channel}: key relayed by {from} — rejoining")),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            CoordInput::MrShare { line } => {
+                if line.starts_with("MODE ") {
+                    vec![
+                        Action::Send {
+                            dest: "MODE_NEXT",
+                            line,
+                        },
+                        Action::Log("mr share executed".to_string()),
+                    ]
+                } else {
+                    vec![Action::Log(format!(
+                        "mr share refused — not a MODE line: {line}"
+                    ))]
+                }
+            }
+            CoordInput::KlEscalated { dead } => {
+                vec![Action::Log(format!(
+                    "KILL THRESHOLD crossed ({dead} bots killed) — \
+                     fleet locked down (+closed +bitch +backup)"
+                ))]
+            }
         }
     }
 }
