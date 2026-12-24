@@ -65,16 +65,34 @@
       knockers); INVITE acceptance with a flood guard (≤3 per 10s,
       known channels only). homechan + homechan-user + bewm flow —
       deferred to add-bot-coordination (partyline/user surfaces)
-- [ ] Closed-channel full policy (closed-invite/private variant
-      enforcement); +take sweep — core closed kick/ban done; the
-      invite/private variants and the massop/massdeop take sequence
-      land with fleet coordination
-- [ ] RBL lookup on join (reverse-IP walk, timed bans); DNS
-      resolution (+r role) with WHOX IP shortcut — needs async DNS
-      plumbing; scheduled with the leaf-side runtime follow-up
-- [ ] Fleet ops: +chan/-chan propagation (hub ShareDelta path
-      exists), slowjoin/slowpart with ±25% jitter ≥10s spacing,
-      cycle/down coordination — add-bot-coordination
+- [x] Closed-channel full policy (closed-invite/private variant
+      enforcement); +take sweep
+      (closed_response now asserts the wraith enforce_closed variants:
+      +i under closed-invite (default 1), +p under closed-private;
+      the massop half of the take sequence runs in the sweep while a
+      channel is held closed — MODE +o for fleet bots present without
+      op, batched 3/line — joining the existing shuffled massdeop
+      take_sweep. Tests: closed_variants_assert_invite_and_private,
+      take_massops_fleet_while_closed)
+- [x] RBL lookup on join (reverse-IP walk, timed bans); DNS
+      resolution with the join host
+      (engine emits Action::Rbl for unknown users from plain-IP hosts
+      when the channel sets rbl=1 (zones via rbl-zones, default
+      dnsbl.dronebl.org; ban minutes via rbl-bantime, default 60);
+      known users are exempt; the leaf driver runs the reverse-IP
+      walk off the hot path (spawn_blocking) and applies MODE +b +
+      KICK + a timed -b. Test: rbl_emitted_for_unknown_ip_joinners_only.
+      Scope note: cloaked/vhost names are skipped — the WHOX-IP
+      shortcut lands when the runtime tracks WHOX IPs on members)
+- [x] Fleet ops: +chan/-chan propagation, slowjoin/slowpart,
+      cycle/down coordination
+      (+chan/-chan: the replica drives the engine — join_missing
+      emits channels present in state but not joined, part_orphaned
+      parts channels whose policy vanished (hub deltas carry both);
+      slowjoin: one join per 10s tick with a 25% deferral chance
+      (≥10s spacing, ±25% jitter); rc `cycle [chan]` and `down`
+      coordinate PART+JOIN / fleet-down per bot through the scheduler
+      pacer. Test: slowjoin_and_slowpart_track_the_replica)
 - [x] Regression tests per punishment path + hostile fixtures
       (tests/engine.rs: bitch method table, +d deop, enforcebans
       join/new-ban, flood kick/quickban/devoice, exemptions, caps,

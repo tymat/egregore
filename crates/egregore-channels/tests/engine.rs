@@ -1551,3 +1551,151 @@ fn whox_entries_populate_members_and_bring_up() {
     assert!(buddy.opped);
     assert_eq!(buddy.userhost("buddy"), "buddy!ident@pal.host");
 }
+
+// ---------------------------------------------------------------------
+// Closed variants + take massop + fleet channel ops (residual tasks)
+// ---------------------------------------------------------------------
+
+#[test]
+fn closed_variants_assert_invite_and_private() {
+    let mut doc = doc_with(chanflags::ChanFlags::CLOSED);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .map(|channel| {
+            channel
+                .settings
+                .insert("closed-private".to_string(), "1".to_string())
+        });
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    let now = Instant::now();
+    let _ = engine.on_self_join("#lab", &doc);
+    // A foreign join trips the closed response: +ip asserted
+    // (closed-invite default 1, closed-private set), then the kick.
+    let actions = engine.on_join("#lab", "stranger", "id", "strange.host", &doc, now);
+    let lines = actions_lines(&actions);
+    assert!(
+        lines.iter().any(|l| l.starts_with("MODE #lab +ip")),
+        "closed variants must assert +i/+p: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("KICK #lab stranger")),
+        "closed core kick still applies: {lines:?}"
+    );
+    // closed-invite=0 drops the invite half.
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .map(|channel| {
+            channel
+                .settings
+                .insert("closed-invite".to_string(), "0".to_string())
+        });
+    let actions = engine.on_join("#lab", "stranger2", "id", "strange2.host", &doc, now);
+    let lines = actions_lines(&actions);
+    assert!(
+        !lines.iter().any(|l| l.contains("+i")),
+        "closed-invite=0 must not assert +i: {lines:?}"
+    );
+}
+
+#[test]
+fn take_massops_fleet_while_closed() {
+    let doc = doc_with(chanflags::ChanFlags::CLOSED);
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    engine.set_net_bots(vec!["me".to_string(), "somebot".to_string()]);
+    let now = Instant::now();
+    let _ = engine.on_self_join("#lab", &doc);
+    // Our fleet bot sits unopped; a stranger is opped. We are op.
+    joined(&mut engine, &doc, "somebot", "bot.host", now);
+    joined(&mut engine, &doc, "stranger", "strange.host", now);
+    engine.on_mode(
+        "#lab",
+        "ChanServ",
+        &["#lab".to_string(), "+o".to_string(), "stranger".to_string()],
+        &doc,
+        now,
+    );
+    engine.on_mode(
+        "#lab",
+        "ChanServ",
+        &["#lab".to_string(), "+o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let actions = engine.sweep(&doc, now);
+    let lines = actions_lines(&actions);
+    assert!(
+        lines.iter().any(|l| l.starts_with("MODE #lab +o somebot")),
+        "take sweep must massop the fleet: {lines:?}"
+    );
+}
+
+#[test]
+fn slowjoin_and_slowpart_track_the_replica() {
+    let doc = doc_with(0);
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    // Missing channel is emitted exactly once until we join.
+    let missing = engine.join_missing(&doc);
+    assert_eq!(missing, vec!["#lab".to_string()]);
+    assert!(engine.join_missing(&doc).is_empty(), "pending dedupe");
+    let _ = engine.on_self_join("#lab", &doc);
+    assert!(engine.join_missing(&doc).is_empty(), "joined: no rejoin");
+    // Policy vanished (-chan): the runtime is orphaned and parted.
+    let part = engine.part_orphaned(&doc_with_only_unrelated());
+    assert!(
+        matches!(part, Some(Action::Send { ref line, .. }) if line.starts_with("PART #lab")),
+        "orphaned channel must part: {part:?}"
+    );
+}
+
+/// A document whose only channel is not #lab (so #lab has no policy).
+fn doc_with_only_unrelated() -> StateDocument {
+    let mut doc = StateDocument::empty();
+    let mut channel = Channel {
+        key: StateDocument::channel_key("#other"),
+        dname: "#other".to_string(),
+        chanflags: 0,
+        ..Default::default()
+    };
+    for (key, value) in egregore_channels::settings::ChanSettings::defaults() {
+        channel.settings.insert(key, value);
+    }
+    doc.upsert_channel(channel);
+    doc
+}
+
+#[test]
+fn rbl_emitted_for_unknown_ip_joinners_only() {
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .map(|channel| channel.settings.insert("rbl".to_string(), "1".to_string()));
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    let now = Instant::now();
+    let _ = engine.on_self_join("#lab", &doc);
+    // Unknown user from an IP host → Rbl action with defaults.
+    let actions = engine.on_join("#lab", "unknown", "id", "192.0.2.9", &doc, now);
+    match actions.iter().find(|a| matches!(a, Action::Rbl { .. })) {
+        Some(Action::Rbl {
+            host,
+            zones,
+            minutes,
+            ..
+        }) => {
+            assert_eq!(host, "192.0.2.9");
+            assert_eq!(zones, &vec!["dnsbl.dronebl.org".to_string()]);
+            assert_eq!(*minutes, 60);
+        }
+        other => panic!("expected an Rbl action, got {other:?}"),
+    }
+    // A known user (plainuser@plain.host) is exempt.
+    let actions = engine.on_join("#lab", "plainuser", "id", "plain.host", &doc, now);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Rbl { .. })),
+        "known users skip RBL"
+    );
+    // rbl off by default: doc_with(0) without the setting emits none.
+    let plain = doc_with(0);
+    let _ = engine.on_self_join("#lab", &plain);
+    let actions = engine.on_join("#lab", "unknown2", "id", "192.0.2.10", &plain, now);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Rbl { .. })));
+}

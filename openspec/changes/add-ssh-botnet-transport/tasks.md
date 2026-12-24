@@ -8,7 +8,7 @@
 - [x] authorized_keys loader: OpenSSH format, Ed25519 only, key comment must equal bot handle; hot-reload on file mtime change and on each new connection
 - [x] Key→handle→user-record mapping; reject unknown/mismatched keys with fingerprint in the audit log; enforce one live session per handle (displace oldest with logged reason; generation-guarded retirement)
 - [x] Channel multiplexing: `tandem` session channel + `egregore-sync@egregore` + `egregore-update@egregore` subsystems on the single SSH connection
-- [~] Keepalives: SSH-level every 30s (both ends, keepalive_max 3); tandem `pi`/`po` with RTT tracking deferred to `add-tandem-protocol` (where the tandem channel becomes meaningful)
+- [x] Keepalives: SSH-level every 30s (both ends, keepalive_max 3); tandem `pi`/`po` with RTT tracking deferred to `add-tandem-protocol` (where the tandem channel becomes meaningful) — delivered there: Rtt events feed the web netview + rtt_ms metrics (live-verified on the rig: `bot \`botA\` RTT 1ms`)
 - [x] `egregore enroll`: generate Ed25519 keypair (0600), emit leaf config skeleton, print authorized_keys line
 - [x] `egregore gen-leaf-config --handle H --nick a --nick b [--authorize]`: reads the hub's own public host key, emits a complete leaf config with `hostkey`/`host`/`port` populated, `--authorize` appends the pubkey to authorized_keys with the handle comment (verified live end-to-end)
 - [x] Fuzz/integration: garbage handshakes and truncated banners must never kill the hub listener (test: `garbage_on_the_listener_never_kills_the_server`)

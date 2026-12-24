@@ -29,6 +29,17 @@ pub enum Action {
     /// A coordination occurrence: the leaf driver translates it into
     /// tandem frames (gi/mr/kl/df) on the botnet bridge.
     Coord(crate::coordination::CoordEvent),
+    /// RBL check on join (add-channel-engine): the driver resolves
+    /// the reverse-IP walk off the hot path and applies a timed ban
+    /// on a positive listing. Zones + ban minutes come from the
+    /// channel settings at emission.
+    Rbl {
+        channel: String,
+        nick: String,
+        host: String,
+        zones: Vec<String>,
+        minutes: u32,
+    },
 }
 
 /// One channel member as seen on IRC.
@@ -159,6 +170,9 @@ pub struct Engine {
     /// Netfight counters per channel (count, window anchor) — the
     /// sweep evaluates once a minute (wraith `fighting`).
     fights: HashMap<String, (u32, Instant)>,
+    /// Slowjoin in flight (add-channel-engine fleet ops): channels
+    /// we have asked to join and not yet seen our own JOIN for.
+    pending_joins: std::collections::HashSet<String>,
 }
 
 impl Engine {
@@ -182,6 +196,7 @@ impl Engine {
             last_rebalance: None,
             join_keys: HashMap::new(),
             fights: HashMap::new(),
+            pending_joins: std::collections::HashSet::new(),
         }
     }
 
@@ -316,8 +331,99 @@ impl Engine {
         runtime.members.clear();
         runtime.split_members = 0;
         runtime.me_op = false;
+        self.pending_joins.remove(&channel.to_ascii_lowercase());
         let _ = Self::policy(doc, channel);
         Vec::new()
+    }
+
+    /// Fleet ops (add-channel-engine): channels present in the
+    /// replica but not yet joined — the driver joins them one per
+    /// tick with jitter (slowjoin: ≥10s spacing, ±25%). Already
+    /// pending channels are not re-emitted until our own JOIN lands
+    /// (or the policy vanishes).
+    pub fn join_missing(&mut self, doc: &StateDocument) -> Vec<String> {
+        let mut missing = Vec::new();
+        for key in doc.channels.keys() {
+            if self.channels.contains_key(key) || self.pending_joins.contains(key) {
+                continue;
+            }
+            // Only channels with a policy (a bare state row for
+            // another network's channel still joins — the replica is
+            // network-scoped by the hub's full sync).
+            self.pending_joins.insert(key.clone());
+            missing.push(key.clone());
+        }
+        missing
+    }
+
+    /// Slowpart side: channels we are in whose policy vanished
+    /// (-chan propagation) — one PART per call; the driver paces.
+    pub fn part_orphaned(&mut self, doc: &StateDocument) -> Option<Action> {
+        let key = self
+            .channels
+            .keys()
+            .find(|key| Self::policy(doc, key).is_none())?
+            .clone();
+        let channel = self
+            .channels
+            .get(&key)
+            .map(|runtime| runtime.key.clone())
+            .unwrap_or_else(|| key.clone());
+        self.pending_joins.remove(&key);
+        self.channels.remove(&key);
+        Some(Action::Send {
+            dest: "MODE_NEXT",
+            line: format!("PART {channel} :channel removed"),
+        })
+    }
+
+    /// Withdraw a pending slowjoin whose policy vanished before we
+    /// joined it (a fast +chan/-chan flapped).
+    pub fn retract_missing(&mut self, doc: &StateDocument) {
+        self.pending_joins
+            .retain(|key| Self::policy(doc, key).is_some());
+    }
+
+    /// Display names of the channels we manage (fleet cycle/down).
+    pub fn channel_names(&self) -> Vec<String> {
+        self.channels.values().map(|r| r.key.clone()).collect()
+    }
+
+    /// The massop half of the take sequence (add-channel-engine):
+    /// while a channel is held closed and we are op, op the fleet's
+    /// bots present without op (batched 3 per line) — the deop half
+    /// is [`Self::take_sweep`].
+    fn massop_sweep(&mut self, channel: &str, policy: &Channel) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if policy.chanflags & ChanFlags::CLOSED == 0 {
+            return actions;
+        }
+        let net_bots = self.net_bots.clone();
+        let unopped: Vec<String> = {
+            let runtime = self.runtime(channel);
+            if !runtime.me_op {
+                return actions;
+            }
+            runtime
+                .members
+                .iter()
+                .filter(|(nick, member)| {
+                    !member.opped
+                        && (net_bots.is_empty()
+                            || net_bots.iter().any(|bot| bot.eq_ignore_ascii_case(nick)))
+                })
+                .map(|(nick, _)| nick.clone())
+                .collect()
+        };
+        for batch in unopped.chunks(3) {
+            let nicks = batch.join(" ");
+            let flags = "o".repeat(batch.len());
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("MODE {channel} +{flags} {nicks}"),
+            });
+        }
+        actions
     }
 
     /// Someone JOINed.
@@ -348,6 +454,43 @@ impl Engine {
             runtime.members.get(nick).cloned().unwrap_or_default()
         };
         let userhost = member.userhost(nick);
+        // RBL lookup on join (opt-in per channel): unknown users from
+        // plain-IP hosts get the reverse-IP walk; known users are
+        // exempt. The driver owns the DNS + timed-ban runtime.
+        let rbl_minutes = policy
+            .settings
+            .get("rbl-bantime")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(60);
+        if policy
+            .settings
+            .get("rbl")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+            != 0
+            && rbl_minutes > 0
+            && Self::user_by_userhost(doc, &userhost).is_none()
+        {
+            let zones: Vec<String> = policy
+                .settings
+                .get("rbl-zones")
+                .map(|list| {
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|zone| !zone.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|zones: &Vec<String>| !zones.is_empty())
+                .unwrap_or_else(|| vec!["dnsbl.dronebl.org".to_string()]);
+            actions.push(Action::Rbl {
+                channel: channel.to_string(),
+                nick: nick.to_string(),
+                host: host.to_string(),
+                zones,
+                minutes: rbl_minutes,
+            });
+        }
         // Closed-channel enforcement.
         if policy.chanflags & ChanFlags::CLOSED != 0
             && !Self::has_channel_access(doc, &userhost, channel)
@@ -1032,6 +1175,27 @@ impl Engine {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(1)
             != 0;
+        let private = policy
+            .settings
+            .get("closed-private")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+            != 0;
+        // Variant enforcement (wraith enforce_closed): while closed,
+        // hold +i under closed-invite and +p under closed-private.
+        let mut modes = String::new();
+        if invite {
+            modes.push('i');
+        }
+        if private {
+            modes.push('p');
+        }
+        if !modes.is_empty() {
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("MODE {channel} +{modes}"),
+            });
+        }
         if ban {
             actions.push(Action::Send {
                 dest: "MODE_NEXT",
@@ -1042,7 +1206,6 @@ impl Engine {
             dest: "MODE_NEXT",
             line: format!("KICK {channel} {nick} :channel is closed"),
         });
-        let _ = invite;
         actions
     }
 
@@ -1079,6 +1242,9 @@ impl Engine {
             let Some(policy) = Self::policy(doc, &key) else {
                 continue;
             };
+            // +take sweep (massop half): op the fleet while closed —
+            // the deop half runs on takeover detection.
+            actions.extend(self.massop_sweep(&key, policy));
             // Netfight window (once per minute, wraith
             // check_netfight): past the threshold on a +protect
             // channel, do_protect locks down via the hub deflag

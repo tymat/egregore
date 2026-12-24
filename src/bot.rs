@@ -196,38 +196,10 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                 if let Some(network) = &features.network {
                                     engine.set_network(network);
                                 }
-                                // On registration, join the replica's
-                                // channels (wraith `join_chans`).
-                                let replica = Arc::clone(&replica);
-                                let handle = handle.clone();
-                                tokio::spawn(async move {
-                                    let deadline = std::time::Instant::now()
-                                        .checked_add(std::time::Duration::from_secs(30))
-                                        .unwrap_or_else(std::time::Instant::now);
-                                    loop {
-                                        let doc = replica.load_full();
-                                        if !doc.channels.is_empty()
-                                            || std::time::Instant::now() > deadline
-                                        {
-                                            for channel in doc.channels.values() {
-                                                if !channel.dname.starts_with('#') {
-                                                    continue;
-                                                }
-                                                handle.send(
-                                                    egregore_irc::client::Command::Send(
-                                                        egregore_irc::scheduler::Dest::SERVER,
-                                                        format!("JOIN {}", channel.dname),
-                                                    ),
-                                                );
-                                            }
-                                            break;
-                                        }
-                                        tokio::time::sleep(
-                                            std::time::Duration::from_millis(500),
-                                        )
-                                        .await;
-                                    }
-                                });
+                                // Channel joining moved to the engine
+                                // tick: slowjoin joins the replica's
+                                // channels one per tick with jitter
+                                // (wraith `join_chans` + slowjoin).
                             }
                             egregore_irc::client::Event::Lag(secs) => {
                                 engine.set_lag(u32::try_from(*secs).unwrap_or(u32::MAX));
@@ -323,7 +295,7 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                                         apply_action(&nick, action, &handle, &to_hub, cloak.as_ref()).await;
                                     }
                                 } else if frame.code == "rc" {
-                                    execute_rc(&nick, &frame, &handle, &to_hub, &engine, cloak.as_mut()).await;
+                                    execute_rc(&nick, &frame, &handle, &to_hub, &engine, cloak.as_mut(), &obs).await;
                                 } else if frame.code == "aw" {
                                     eprintln!(
                                         "egregore: irc `{nick}` NET ALARM: {}",
@@ -426,6 +398,43 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
                             }
                         }
                         let doc = replica.load_full();
+                        // Fleet channel ops (slowjoin/slowpart,
+                        // +chan/-chan propagation): join missing
+                        // channels one per tick (10s spacing) with a
+                        // 25% deferral chance (the ±25% jitter),
+                        // part channels whose policy vanished.
+                        engine.retract_missing(&doc);
+                        let defer = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_nanos() % 4 == 0)
+                            .unwrap_or(false);
+                        if !defer {
+                            if let Some(channel) =
+                                engine.join_missing(&doc).into_iter().next()
+                            {
+                                if channel.starts_with('#') {
+                                    eprintln!(
+                                        "egregore: irc `{nick}` slowjoin: {channel}"
+                                    );
+                                    handle.send(
+                                        egregore_irc::client::Command::Send(
+                                            egregore_irc::scheduler::Dest::SERVER,
+                                            format!("JOIN {channel}"),
+                                        ),
+                                    );
+                                }
+                            }
+                            if let Some(action) = engine.part_orphaned(&doc) {
+                                apply_action(
+                                    &nick,
+                                    action,
+                                    &handle,
+                                    &to_hub,
+                                    cloak.as_ref(),
+                                )
+                                .await;
+                            }
+                        }
                         // Cookie keys ride the shared state
                         // (`cookie-key` setting per channel).
                         for channel in doc.channels.values() {
@@ -820,6 +829,15 @@ enum RcCommand {
     Away(String),
     Back,
     Rollback,
+    /// Cycle a channel (PART+JOIN through the pacer). No argument =
+    /// every managed channel.
+    Cycle(String),
+    /// Fleet down coordination: part every managed channel (the IRC
+    /// link stays; silent-rejoin parity when reversed with `back`).
+    Down,
+    /// Traceroute: reply `td` with a timesync-normalized stamp so the
+    /// hub reports per-hop timing.
+    Trace,
     Unknown(String),
 }
 
@@ -846,6 +864,9 @@ fn parse_rc(text: &str) -> RcCommand {
         "away" => RcCommand::Away(rest.join(" ")),
         "back" => RcCommand::Back,
         "rollback" => RcCommand::Rollback,
+        "cycle" => RcCommand::Cycle(rest.first().map(|c| (*c).to_string()).unwrap_or_default()),
+        "down" => RcCommand::Down,
+        "trace" | "t" => RcCommand::Trace,
         "say" => RcCommand::Say(rest.join(" ")),
         other if !other.is_empty() => RcCommand::Unknown(other.to_string()),
         _ => RcCommand::Unknown(String::new()),
@@ -913,7 +934,86 @@ async fn apply_action(
                 let _ = to_hub.send(frame).await;
             }
         }
+        egregore_channels::engine::Action::Rbl {
+            channel,
+            nick: joined,
+            host,
+            zones,
+            minutes,
+        } => {
+            // Off the hot path: the reverse-IP walk blocks on DNS.
+            let handle = irc_handle.clone();
+            tokio::spawn(async move {
+                rbl_check(&channel, &joined, &host, zones, minutes, &handle).await;
+            });
+        }
     }
+}
+
+/// RBL lookup on join (add-channel-engine): reverse-IP walk over the
+/// configured zones; any A record answers "listed" → timed ban +
+/// kick. Unknown/failed lookups are silent no-ops (a broken DNS
+/// path must never punish users).
+async fn rbl_check(
+    channel: &str,
+    nick: &str,
+    host: &str,
+    zones: Vec<String>,
+    minutes: u32,
+    irc: &egregore_irc::client::ClientHandle,
+) {
+    let trimmed = host
+        .trim_start_matches(['(', '['])
+        .trim_end_matches([')', ']']);
+    let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() else {
+        return; // cloaked/vhost names are not RBL-checkable here
+    };
+    let [a, b, c, d] = ip.octets();
+    let reversed = format!("{d}.{c}.{b}.{a}");
+    let queries: Vec<String> = zones
+        .iter()
+        .map(|zone| format!("{reversed}.{zone}:53"))
+        .collect();
+    let listed = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        for query in queries {
+            if query
+                .to_socket_addrs()
+                .map(|mut addrs| addrs.next().is_some())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !listed {
+        return;
+    }
+    eprintln!("egregore: RBL: {nick} ({ip}) listed — banning for {minutes}m ({channel})");
+    irc.send(egregore_irc::client::Command::Send(
+        egregore_irc::scheduler::Dest::MODE_NEXT,
+        format!("MODE {channel} +b *!*@{ip}"),
+    ));
+    irc.send(egregore_irc::client::Command::Send(
+        egregore_irc::scheduler::Dest::MODE_NEXT,
+        format!("KICK {channel} {nick} :RBL listed"),
+    ));
+    // Timed unban (minutes): the scheduler paces the line.
+    let irc = irc.clone();
+    let channel = channel.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(
+            u64::from(minutes).saturating_mul(60),
+        ))
+        .await;
+        irc.send(egregore_irc::client::Command::Send(
+            egregore_irc::scheduler::Dest::MODE_NEXT,
+            format!("MODE {channel} -b *!*@{ip}"),
+        ));
+    });
 }
 
 /// Execute an `rc` fleet-command frame addressed to us
@@ -926,6 +1026,7 @@ async fn execute_rc(
     to_hub: &tokio::sync::mpsc::Sender<Frame>,
     engine: &egregore_channels::engine::Engine,
     cloak: Option<&mut egregore_irc::ctcp::Cloak>,
+    obs: &LeafObs,
 ) {
     let origin = frame.arg(0).unwrap_or("hub").to_string();
     let target = frame.arg(1).unwrap_or_default();
@@ -1041,6 +1142,69 @@ async fn execute_rc(
                 line,
             ));
             let _ = to_hub.send(reply(format!("{nick}: back"))).await;
+        }
+        RcCommand::Cycle(channel) => {
+            // Fleet cycle coordination: PART+JOIN one channel (or all
+            // managed) through the scheduler's pacer.
+            let targets: Vec<String> = if channel.is_empty() {
+                engine.channel_names()
+            } else {
+                vec![channel]
+            };
+            eprintln!(
+                "egregore: irc `{nick}` rc cycle {} (from {origin})",
+                targets.join(",")
+            );
+            for target in targets {
+                irc_handle.send(egregore_irc::client::Command::Send(
+                    egregore_irc::scheduler::Dest::MODE_NEXT,
+                    format!("PART {target} :cycling"),
+                ));
+                irc_handle.send(egregore_irc::client::Command::Send(
+                    egregore_irc::scheduler::Dest::SERVER,
+                    format!("JOIN {target}"),
+                ));
+            }
+            let _ = to_hub.send(reply(format!("{nick}: cycling"))).await;
+        }
+        RcCommand::Down => {
+            // Fleet down coordination: part every managed channel —
+            // the IRC link stays up (silent-rejoin parity: `cycle`
+            // and the slowjoin tick bring them back).
+            let targets = engine.channel_names();
+            eprintln!(
+                "egregore: irc `{nick}` rc down — parting {} channel(s) (from {origin})",
+                targets.len()
+            );
+            for target in targets {
+                irc_handle.send(egregore_irc::client::Command::Send(
+                    egregore_irc::scheduler::Dest::MODE_NEXT,
+                    format!("PART {target} :down"),
+                ));
+            }
+            let _ = to_hub.send(reply(format!("{nick}: down"))).await;
+        }
+        RcCommand::Trace => {
+            // Traceroute reply (t/td runtime): stamp with the
+            // timesync-normalized clock so the hub reports per-hop
+            // timing; multi-hop chains relay via the td broadcast.
+            let local = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            // Timesync-normalized (the hub clock is the reference).
+            let stamp_ms = {
+                let local_ms = i128::from(u64::try_from(local).unwrap_or(0));
+                let offset_ms = i128::from(obs.current_offset()).saturating_mul(1000);
+                let normalized = local_ms.checked_add(offset_ms).unwrap_or(local_ms);
+                u64::try_from(normalized.clamp(0, i128::from(u64::MAX))).unwrap_or(0)
+            };
+            let _ = to_hub
+                .send(Frame::from_args(
+                    "td",
+                    vec![origin.clone(), format!("{nick}@{stamp_ms}")],
+                ))
+                .await;
         }
         RcCommand::Unknown(what) => {
             let _ = to_hub
@@ -2183,6 +2347,30 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
                     if frame.arg(1) == Some("cookie") || frame.arg(1) == Some("hijack") {
                         obsv.metrics
                             .incr("op_cookie_failures_total", &[("bot", from)]);
+                    }
+                }
+                HubTandemEvent::Frame { from, frame } if frame.code == "td" => {
+                    // Traceroute reply (t/td runtime): the leaf stamps
+                    // with its timesync-normalized clock; the hub
+                    // receipt minus the stamp is the per-hop timing.
+                    if let Some((bot, stamp)) = frame
+                        .arg(1)
+                        .and_then(|hop| hop.split_once('@'))
+                        .and_then(|(bot, stamp)| stamp.parse::<u64>().ok().map(|s| (bot, s)))
+                    {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let delta = u64::try_from(now_ms).unwrap_or(0).saturating_sub(stamp);
+                        let origin = frame.arg(0).unwrap_or("hub").to_string();
+                        let line = format!("trace {origin}: hub → {bot} {delta}ms (return leg)");
+                        obsv.telemetry.log(
+                            egregore_observability::classes::Class::Botnet,
+                            &from,
+                            &line,
+                        );
+                        obsv.console.lock().await.broadcast_class(&line, 't').await;
                     }
                 }
                 HubTandemEvent::Frame { from, frame } if frame.code == "lo" => {
