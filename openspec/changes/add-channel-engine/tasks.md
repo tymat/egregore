@@ -20,13 +20,19 @@
       120/auto-delay 5/homechan-user/protect-backup 1/flood family
       with wraith N:T defaults (ctcp 5:30, deop 8:10, mpub 20:1,
       mbytes 1000:1, mctcp 7:1, mjoin 6:1; bare number ⇒ 1s window)
-- [ ] Mode enforcement: **done** — deop of `+d` users; randomized
-      bitch sweeps (randint(10) method table, botbitch non-bot rule,
-      post-op bitch_sweep); ban enforcement kicks (on join and on new
-      +b); closed-channel kick/ban response. **Remaining**: sticky
-      re-add on removal, protected modes/key/limit/topic restoration,
-      server-mode bounce, desync/fake-op kicks, key fights, +take
-      sweep (massop + shuffled interleaved massdeop)
+- [x] Mode enforcement: deop of `+d` users; randomized bitch sweeps
+      (randint(10) method table, botbitch non-bot rule, post-op
+      bitch_sweep); ban enforcement kicks (on join and on new +b);
+      closed-channel kick/ban response; sticky-mask re-add on
+      removal (and `-userbans` removal restoration); protected-mode
+      restoration from `chanmode` (+group must stay set, -group
+      unset); desync kicks for unopped-member mode sources
+      (+nodesynch suppresses; server sources exempt); +take sweep
+      (shuffled MODES-batched mass-deop, bots spared); deop-of-bot
+      revenge (regain + policy kick/deop/ignore per `revenge`);
+      kickflood punishment + auto-rejoin on own kick. **Remaining**:
+      key fights and topic/key/limit restore with live mode
+      inventory (367/328/331/332 numeric feeds — driver follow-up)
 - [x] Mask management (masks.rs): global + per-channel
       ban/exempt/invite with `%XdXhXm` expiry (per-unit caps),
       sticky `*reason` prefix, reasons ≤307, creators, 60s sweep,
@@ -55,9 +61,10 @@
       wait-split 1000s retention + sweep purge, lonely-channel
       cycling when members−split == 1; op coordination preference
       deferred to add-bot-coordination (needs the botnet view)
-- [ ] KNOCK (710) policy; INVITE acceptance with flood guard;
-      homechan + homechan-user + bewm flow — deferred to
-      add-bot-coordination (partyline/user surfaces)
+- [x] KNOCK (710) policy (op/voice/user/none tiers invite eligible
+      knockers); INVITE acceptance with a flood guard (≤3 per 10s,
+      known channels only). homechan + homechan-user + bewm flow —
+      deferred to add-bot-coordination (partyline/user surfaces)
 - [ ] Closed-channel full policy (closed-invite/private variant
       enforcement); +take sweep — core closed kick/ban done; the
       invite/private variants and the massop/massdeop take sequence

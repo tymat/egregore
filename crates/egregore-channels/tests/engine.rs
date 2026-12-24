@@ -472,3 +472,385 @@ fn hostile_events_never_panic() {
     // Weird channels.
     let _ = engine.on_join("######", "x", "u", "h", &doc, now);
 }
+
+#[test]
+fn sticky_mask_readded_on_removal() {
+    let mut doc = doc_with(chanflags::ChanFlags::ENFORCEBANS | chanflags::ChanFlags::USERBANS);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .masks
+        .push(Mask {
+            kind: MaskKind::Ban,
+            pattern: "*!*@sticky.host".to_string(),
+            expires: None,
+            sticky: true,
+            reason: "locked".to_string(),
+            creator: "op".to_string(),
+        });
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    // Someone sets the sticky ban, then removes it.
+    let _ = engine.on_mode(
+        "#lab",
+        "opper",
+        &[
+            "#lab".to_string(),
+            "+b".to_string(),
+            "*!*@sticky.host".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    // The opper must be an opped member to avoid the desync kick.
+    {
+        let runtime = engine.runtime_mut("#lab");
+        let member = runtime.members.entry("opper".to_string()).or_default();
+        member.opped = true;
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &[
+            "#lab".to_string(),
+            "-b".to_string(),
+            "*!*@sticky.host".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    assert!(
+        actions_lines(&actions).contains(&"MODE #lab +b *!*@sticky.host"),
+        "{actions:?}"
+    );
+    // Non-sticky removals are left alone (userbans allowed).
+    let _ = engine.on_mode(
+        "#lab",
+        "opper",
+        &[
+            "#lab".to_string(),
+            "+b".to_string(),
+            "*!*@temp.host".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &[
+            "#lab".to_string(),
+            "-b".to_string(),
+            "*!*@temp.host".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions).iter().any(|l| l.contains("+b")),
+        "{actions:?}"
+    );
+
+    // -userbans: users may not remove bans either — restored.
+    let doc = doc_with(chanflags::ChanFlags::ENFORCEBANS);
+    let mut engine = Engine::new("me");
+    {
+        let runtime = engine.runtime_mut("#lab");
+        let member = runtime.members.entry("opper".to_string()).or_default();
+        member.opped = true;
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &[
+            "#lab".to_string(),
+            "-b".to_string(),
+            "*!*@any.host".to_string(),
+        ],
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["MODE #lab +b *!*@any.host"]);
+}
+
+#[test]
+fn protected_modes_restore() {
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("chanmode".to_string(), "+nt-il".to_string());
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    // Someone opped removes +n → restored.
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime
+            .members
+            .insert("opper".to_string(), Default::default());
+        runtime.members.get_mut("opper").unwrap().opped = true;
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &["#lab".to_string(), "-n".to_string()],
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["MODE #lab +n"]);
+    // Someone sets +i (must stay unset) → removed.
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &["#lab".to_string(), "+i".to_string()],
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["MODE #lab -i"]);
+    // Unlisted modes are untouched.
+    let actions = engine.on_mode(
+        "#lab",
+        "opper",
+        &["#lab".to_string(), "+c".to_string()],
+        &doc,
+        now,
+    );
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn desync_kick_for_unopped_mode_source() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime
+            .members
+            .insert("faker".to_string(), Default::default());
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "faker",
+        &["#lab".to_string(), "+o".to_string(), "faker".to_string()],
+        &doc,
+        now,
+    );
+    assert!(
+        actions_lines(&actions).contains(&"KICK #lab faker :desync"),
+        "{actions:?}"
+    );
+    // +nodesynch suppresses the desync fight (services desyncs).
+    let doc = doc_with(chanflags::ChanFlags::NODESYNCH);
+    let actions = engine.on_mode(
+        "#lab",
+        "faker",
+        &["#lab".to_string(), "+o".to_string(), "faker".to_string()],
+        &doc,
+        now,
+    );
+    assert!(
+        !actions_lines(&actions).iter().any(|l| l.contains("desync")),
+        "{actions:?}"
+    );
+    // Server-sourced modes never trip it.
+    let actions = engine.on_mode(
+        "#lab",
+        "",
+        &["#lab".to_string(), "+o".to_string(), "someone".to_string()],
+        &doc,
+        now,
+    );
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn take_sweep_deops_non_bots() {
+    let doc = doc_with(chanflags::ChanFlags::TAKE);
+    let now = Instant::now();
+    let mut engine = Engine::new("me").with_rng(Box::new(Fixed(0)));
+    joined(&mut engine, &doc, "themaster", "masters.host", now);
+    joined(&mut engine, &doc, "thebot", "bot.host", now);
+    joined(&mut engine, &doc, "regular1", "plain.host", now);
+    joined(&mut engine, &doc, "regular2", "plain.host", now);
+    {
+        let runtime = engine.runtime_mut("#lab");
+        for nick in ["themaster", "thebot", "regular1", "regular2"] {
+            runtime.members.get_mut(nick).unwrap().opped = true;
+        }
+    }
+    // We get opped → take fires.
+    let actions = engine.on_mode(
+        "#lab",
+        "srv",
+        &["#lab".to_string(), "+o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    // Non-bots deopped (the master has access but take spares only
+    // bots); thebot is spared.
+    let deops: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("MODE #lab -o"))
+        .collect();
+    assert!(deops.iter().any(|l| l.contains("regular1")), "{lines:?}");
+    assert!(!deops.iter().any(|l| l.contains("thebot")), "{lines:?}");
+}
+
+#[test]
+fn kicked_bot_rejoins_and_kickflood_fires() {
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("flood-kick".to_string(), "3:10".to_string());
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    joined(&mut engine, &doc, "victim1", "plain.host", now);
+    joined(&mut engine, &doc, "victim2", "plain.host", now);
+    joined(&mut engine, &doc, "victim3", "plain.host", now);
+    for victim in ["victim1", "victim2"] {
+        let _ = engine.on_kick("#lab", "kicky", victim, "bored", &doc, now);
+    }
+    // Third kick trips the kick flood.
+    let actions = engine.on_kick("#lab", "kicky", "victim3", "bored", &doc, now);
+    assert_eq!(actions_lines(&actions), vec!["KICK #lab kicky :kickflood"]);
+    // Our own kick: rejoin.
+    let actions = engine.on_kick("#lab", "kicky", "me", "begone", &doc, now);
+    assert_eq!(actions_lines(&actions), vec!["JOIN #lab"]);
+}
+
+#[test]
+fn knock_policy_invites_eligible() {
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("knock".to_string(), "1".to_string()); // op
+    let mut engine = Engine::new("me");
+    // A master knocks → invited.
+    let actions = engine.on_knock("#lab", "themaster!ident@masters.host", &doc);
+    assert_eq!(actions_lines(&actions), vec!["INVITE themaster #lab"]);
+    // A plain user knocks → nothing.
+    let actions = engine.on_knock("#lab", "rando!i@plain.host", &doc);
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+    // knock none → nothing even for masters.
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("knock".to_string(), "0".to_string());
+    let actions = engine.on_knock("#lab", "themaster!ident@masters.host", &doc);
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn deop_of_bot_triggers_revenge() {
+    let doc = doc_with(0); // revenge default = react
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    // We were opped, then someone deops us.
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+        runtime
+            .members
+            .insert("aggressor".to_string(), Default::default());
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "aggressor",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(lines.contains(&"MODE #lab +o me"), "{lines:?}");
+    assert!(lines.contains(&"KICK #lab aggressor :revenge"), "{lines:?}");
+
+    // revenge=deop → deop instead of kick.
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("revenge".to_string(), "deop".to_string());
+    let mut engine = Engine::new("me");
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+        runtime
+            .members
+            .insert("aggressor".to_string(), Default::default());
+        runtime.members.get_mut("aggressor").unwrap().opped = true;
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "aggressor",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    let lines = actions_lines(&actions);
+    assert!(lines.contains(&"MODE #lab -o aggressor"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("revenge")), "{lines:?}");
+
+    // revenge=ignore → only the re-op.
+    let mut doc = doc_with(0);
+    doc.channels
+        .get_mut(&StateDocument::channel_key("#lab"))
+        .unwrap()
+        .settings
+        .insert("revenge".to_string(), "ignore".to_string());
+    let mut engine = Engine::new("me");
+    {
+        let runtime = engine.runtime_mut("#lab");
+        runtime.me_op = true;
+    }
+    let actions = engine.on_mode(
+        "#lab",
+        "someone",
+        &["#lab".to_string(), "-o".to_string(), "me".to_string()],
+        &doc,
+        now,
+    );
+    assert_eq!(actions_lines(&actions), vec!["MODE #lab +o me"]);
+}
+
+#[test]
+fn invites_accepted_with_flood_guard() {
+    let doc = doc_with(0);
+    let now = Instant::now();
+    let mut engine = Engine::new("me");
+    let invite = |engine: &mut Engine, chan: &str| {
+        let message =
+            egregore_irc::line::parse_line(&format!(":inviter!i@h INVITE me {chan}")).unwrap();
+        engine.on_irc_message(&message, &doc, now)
+    };
+    // Known channel invites accepted (≤3 in the window).
+    for i in 1..=3 {
+        let actions = invite(&mut engine, "#lab");
+        assert_eq!(actions_lines(&actions), vec!["JOIN #lab"], "invite {i}");
+    }
+    // The fourth inside 10s is refused.
+    let actions = invite(&mut engine, "#lab");
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+    // Unknown channels are never joined.
+    let mut engine = Engine::new("me");
+    let actions = invite(&mut engine, "#unknown");
+    assert!(actions_lines(&actions).is_empty(), "{actions:?}");
+    // The window resets.
+    let mut engine = Engine::new("me");
+    for _ in 0..3 {
+        let _ = invite(&mut engine, "#lab");
+    }
+    let later = now + Duration::from_secs(11);
+    let message = egregore_irc::line::parse_line(":inviter!i@h INVITE me #lab").unwrap();
+    let actions = engine.on_irc_message(&message, &doc, later);
+    assert_eq!(actions_lines(&actions), vec!["JOIN #lab"]);
+}

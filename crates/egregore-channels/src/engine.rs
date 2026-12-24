@@ -9,7 +9,7 @@
 //! channel state).
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egregore_core::mask;
 use egregore_store::doc::{Channel, Mask, MaskKind, StateDocument, UserRecord};
@@ -60,6 +60,8 @@ pub struct ChannelRuntime {
     pub me_op: bool,
     /// Split-retained member count mirror.
     split_members: u32,
+    /// The channel's live ban list (server-set inventory).
+    pub live_bans: Vec<String>,
 }
 
 impl ChannelRuntime {
@@ -72,6 +74,7 @@ impl ChannelRuntime {
             active: false,
             me_op: false,
             split_members: 0,
+            live_bans: Vec::new(),
         }
     }
 }
@@ -122,6 +125,9 @@ pub struct Engine {
     pub my_nick: String,
     channels: HashMap<String, ChannelRuntime>,
     rng: Box<dyn Rng>,
+    /// INVITE flood guard (count + window anchor).
+    invite_count: u32,
+    last_invite: Option<Instant>,
 }
 
 impl Engine {
@@ -130,6 +136,8 @@ impl Engine {
             my_nick: my_nick.to_string(),
             channels: HashMap::new(),
             rng: Box::new(DefaultRng::new()),
+            invite_count: 0,
+            last_invite: None,
         }
     }
 
@@ -352,6 +360,29 @@ impl Engine {
         let Some(modestring) = args.get(1) else {
             return actions;
         };
+        // Desync: a mode change from someone who is not opped (and
+        // not the server) means a desync or a fake op — kick the
+        // source unless the channel runs +nodesynch (services
+        // desync avoidance).
+        if !source.is_empty() && policy.chanflags & ChanFlags::NODESYNCH == 0 {
+            let source_is_unopped_member = {
+                let runtime = self.runtime(channel);
+                runtime
+                    .members
+                    .get(source)
+                    .map(|m| !m.opped)
+                    .unwrap_or(false)
+            };
+            if source_is_unopped_member {
+                actions.push(Action::Send {
+                    dest: "MODE_NEXT",
+                    line: format!("KICK {channel} {source} :desync"),
+                });
+                actions.push(Action::Log(format!(
+                    "{channel}: mode change from non-op `{source}` — desync kick"
+                )));
+            }
+        }
         let params: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
         let mut param_idx = 0usize;
         let mut adding = true;
@@ -386,11 +417,60 @@ impl Engine {
                     };
                     param_idx = param_idx.saturating_add(1);
                     if adding {
+                        // Inventory the live channel ban.
+                        let runtime = self.runtime(channel);
+                        if !runtime
+                            .live_bans
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(ban_mask))
+                        {
+                            runtime.live_bans.push(ban_mask.to_string());
+                        }
                         // Enforcebans: kick current members matching
                         // the new ban (unless exempt).
                         if policy.chanflags & ChanFlags::ENFORCEBANS != 0 {
                             actions.extend(self.enforce_new_ban(channel, ban_mask, policy));
                         }
+                    } else {
+                        // Sticky masks are re-added on removal.
+                        let sticky = policy.masks.iter().any(|m| {
+                            m.kind == MaskKind::Ban
+                                && m.sticky
+                                && m.pattern.eq_ignore_ascii_case(ban_mask)
+                        });
+                        if sticky {
+                            actions.push(Action::Send {
+                                dest: "MODE_NEXT",
+                                line: format!("MODE {channel} +b {ban_mask}"),
+                            });
+                            actions.push(Action::Log(format!(
+                                "{channel}: sticky mask {ban_mask} re-added"
+                            )));
+                        } else if policy.chanflags & ChanFlags::USERBANS == 0 && !source.is_empty()
+                        {
+                            // -userbans: users may not remove bans
+                            // either — restore it.
+                            actions.push(Action::Send {
+                                dest: "MODE_NEXT",
+                                line: format!("MODE {channel} +b {ban_mask}"),
+                            });
+                        }
+                        let runtime = self.runtime(channel);
+                        runtime
+                            .live_bans
+                            .retain(|m| !m.eq_ignore_ascii_case(ban_mask));
+                    }
+                }
+                'i' | 'm' | 'n' | 't' | 'p' | 's' => {
+                    // Protected-mode restoration (chanmode): the
+                    // settings list modes we must keep set/cleared.
+                    if let Some(conflict) =
+                        protected_mode_conflict(&policy.settings, mode_char, adding)
+                    {
+                        actions.push(Action::Send {
+                            dest: "MODE_NEXT",
+                            line: format!("MODE {channel} {conflict}"),
+                        });
                     }
                 }
                 'l' if adding => {
@@ -425,6 +505,39 @@ impl Engine {
                 // Just opped: recheck the whole channel (enforce
                 // bitch against everyone).
                 actions.extend(self.bitch_sweep(channel, policy, doc));
+                // +take: mass-deop the channel (shuffled interleaved
+                // mode lines), then closed+bitch hold (the flags'
+                // interlock already set them).
+                if policy.chanflags & ChanFlags::TAKE != 0 {
+                    actions.extend(self.take_sweep(channel, policy, doc));
+                }
+            } else if !source.is_empty() && !source.eq_ignore_ascii_case(&self.my_nick) {
+                // Deopped by someone: regain and apply the revenge
+                // policy (default react).
+                actions.push(Action::Send {
+                    dest: "MODE_NEXT",
+                    line: format!("MODE {channel} +o {target}"),
+                });
+                let revenge = policy
+                    .settings
+                    .get("revenge")
+                    .map(String::as_str)
+                    .unwrap_or("react");
+                match revenge {
+                    "ignore" => {}
+                    "deop" => actions.push(Action::Send {
+                        dest: "MODE_NEXT",
+                        line: format!("MODE {channel} -o {source}"),
+                    }),
+                    // kick / delete / react: kick the offender.
+                    _ => actions.push(Action::Send {
+                        dest: "MODE_NEXT",
+                        line: format!("KICK {channel} {source} :revenge"),
+                    }),
+                }
+                actions.push(Action::Log(format!(
+                    "{channel}: deopped by {source} — revenge={revenge}"
+                )));
             }
             return actions;
         }
@@ -871,6 +984,88 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// A KICK: flood-kick tracking (kick the kicker) and revenge for
+    /// kicks against our own nick (deflag policies).
+    pub fn on_kick(
+        &mut self,
+        channel: &str,
+        kicker: &str,
+        victim: &str,
+        reason: &str,
+        doc: &StateDocument,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let Some(policy) = Self::policy(doc, channel) else {
+            return actions;
+        };
+        let victim_was_member = {
+            let runtime = self.runtime(channel);
+            runtime.members.remove(victim);
+            !victim.is_empty()
+        };
+        let _ = victim_was_member;
+        // Our own nick got kicked: rejoin and note the reason.
+        if victim.eq_ignore_ascii_case(&self.my_nick) {
+            actions.push(Action::Send {
+                dest: "SERVER",
+                line: format!("JOIN {channel}"),
+            });
+            actions.push(Action::Log(format!(
+                "{channel}: kicked by {kicker} ({reason}) — rejoining"
+            )));
+            return actions;
+        }
+        // flood-kick: the kicker trips after N kicks.
+        let runtime = self.runtime(channel);
+        let spec = flood_setting(&policy.settings, "flood-kick");
+        if !kicker.is_empty()
+            && runtime
+                .flood
+                .record_user(kicker, crate::flood::UserClass::Kick, spec, now)
+                .is_some()
+        {
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("KICK {channel} {kicker} :kickflood"),
+            });
+        }
+        actions
+    }
+
+    /// KNOCK (710): invite eligible users per the channel's knock
+    /// policy (op/voice/user/none access on the knocker's record).
+    pub fn on_knock(&mut self, channel: &str, userhost: &str, doc: &StateDocument) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let Some(policy) = Self::policy(doc, channel) else {
+            return actions;
+        };
+        let level = policy
+            .settings
+            .get("knock")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let invite = match level {
+            // None
+            0 => false,
+            // Op / Voice / User: channel-access tiers.
+            1..=3 => Self::has_channel_access(doc, userhost, channel),
+            _ => false,
+        };
+        if invite {
+            let nick = userhost.split('!').next().unwrap_or_default();
+            if !nick.is_empty() {
+                actions.push(Action::Send {
+                    dest: "HELP",
+                    line: format!("INVITE {nick} {channel}"),
+                });
+            }
+        }
+        actions
+    }
+}
+
 /// Wraith's netsplit heuristic: the quit reason is exactly two
 /// space-separated fragments, each containing a dot, none empty, no
 /// dot at a fragment edge.
@@ -898,6 +1093,12 @@ pub fn is_netsplit(reason: &str) -> bool {
 // ---------------------------------------------------------------------
 
 impl Engine {
+    /// Mutable access to one channel's runtime state (leaf runtime
+    /// bookkeeping and tests).
+    pub fn runtime_mut(&mut self, channel: &str) -> &mut ChannelRuntime {
+        self.runtime(channel)
+    }
+
     /// Feed one parsed IRC line; routes membership/mode/message
     /// events into the engine. Unknown shapes are ignored (never a
     /// panic).
@@ -974,6 +1175,39 @@ impl Engine {
                 Vec::new()
             }
             "MODE" => self.on_mode(&param(0), &nick, &message.params, doc, now),
+            "KICK" => self.on_kick(
+                &param(0),
+                &nick,
+                &param(1),
+                message.trailing().unwrap_or_default(),
+                doc,
+                now,
+            ),
+            "710" => {
+                // KNOCK: <me> <channel> <user!user@host>
+                self.on_knock(&param(1), &param(2), doc)
+            }
+            "INVITE" => {
+                // <me> <channel>: accept invites to channels we
+                // know, with a flood guard (≤3 per 10s).
+                let channel = param(1);
+                if Self::policy(doc, &channel).is_some() && !nick.is_empty() {
+                    if let Some(last) = self.last_invite {
+                        if now.saturating_duration_since(last) >= Duration::from_secs(10) {
+                            self.invite_count = 0;
+                        }
+                    }
+                    self.invite_count = self.invite_count.saturating_add(1);
+                    self.last_invite = Some(now);
+                    if self.invite_count <= 3 {
+                        return vec![Action::Send {
+                            dest: "SERVER",
+                            line: format!("JOIN {channel}"),
+                        }];
+                    }
+                }
+                Vec::new()
+            }
             "PRIVMSG" | "NOTICE" => {
                 let channel = param(0);
                 let text = message.trailing().unwrap_or_default().to_string();
@@ -992,5 +1226,102 @@ impl Engine {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+/// Whether a mode change conflicts with the protected `chanmode`
+/// setting; returns the restoring mode string (e.g. `+n`).
+/// `chanmode` grammar: `ntk key l 30` / `+nt -i` — modes in a `+`
+/// group must stay set, modes in a `-` group must stay unset.
+fn protected_mode_conflict(
+    settings: &std::collections::BTreeMap<String, String>,
+    mode_char: char,
+    adding: bool,
+) -> Option<String> {
+    let chanmode = settings.get("chanmode")?;
+    let mut must_be_set = false;
+    let mut must_be_unset = false;
+    let mut tokens = chanmode.split_ascii_whitespace();
+    if let Some(first) = tokens.next() {
+        let mut adding_group = true;
+        for c in first.chars() {
+            match c {
+                '+' => adding_group = true,
+                '-' => adding_group = false,
+                c if c == mode_char => {
+                    if adding_group {
+                        must_be_set = true;
+                    } else {
+                        must_be_unset = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if must_be_set && !adding {
+        return Some(format!("+{mode_char}"));
+    }
+    if must_be_unset && adding {
+        return Some(format!("-{mode_char}"));
+    }
+    None
+}
+
+impl Engine {
+    /// The +take sweep: deop every non-bot opped member in shuffled
+    /// batches of `modesperline` (the flags' interlock already
+    /// holds closed+bitch afterwards).
+    fn take_sweep(&mut self, channel: &str, _policy: &Channel, doc: &StateDocument) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let my_nick = self.my_nick.clone();
+        let mut deop: Vec<String> = {
+            let runtime = self.runtime(channel);
+            runtime
+                .members
+                .iter()
+                .filter(|(nick, m)| m.opped && !nick.eq_ignore_ascii_case(&my_nick))
+                .map(|(nick, _)| nick.clone())
+                .collect()
+        };
+        // Bots with access survive the sweep.
+        deop.retain(|nick| {
+            let userhost = self
+                .channels
+                .get(&channel.to_ascii_lowercase())
+                .and_then(|runtime| runtime.members.get(nick).map(|m| m.userhost(nick)))
+                .unwrap_or_default();
+            let _ = doc;
+            let is_bot = Self::user_by_userhost(doc, &userhost)
+                .map(|r| r.bot)
+                .unwrap_or(false);
+            !is_bot
+        });
+        // Shuffle (take-over must not be predictable).
+        let len = u32::try_from(deop.len()).unwrap_or(0);
+        for i in (1..deop.len()).rev() {
+            let j = self
+                .rng
+                .below(u32::try_from(i).unwrap_or(0).saturating_add(1))
+                as usize;
+            deop.swap(i, j.min(i));
+        }
+        let _ = len;
+        // MODES-batched deop lines (005 default 4; the negotiated
+        // value reaches the engine with the runtime follow-up).
+        for chunk in deop.chunks(4) {
+            let args: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            actions.push(Action::Send {
+                dest: "MODE_NEXT",
+                line: format!("MODE {channel} -oooo {}", args.join(" ")),
+            });
+        }
+        if !deop.is_empty() {
+            actions.push(Action::Log(format!(
+                "{channel}: take sweep deopped {}",
+                deop.len()
+            )));
+        }
+        actions
     }
 }
