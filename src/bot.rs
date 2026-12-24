@@ -1,0 +1,1305 @@
+//! Per-bot and hub runtime entry points.
+//!
+//! The hub runs the SSH listener, the tandem core actor, and the
+//! state store: encrypted persistent state with backups, full sync
+//! over the `egregore-sync@egregore` subsystem on link, and share
+//! deltas with per-leaf replay journals. Leaf children connect with
+//! user `handle/nick`, run the tandem leaf actor, assemble the full
+//! sync into their in-memory replica, apply deltas, and report
+//! readiness.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use egregore_botnet::codec::Frame;
+use egregore_botnet::hub::{
+    HubIdentity, HubOptions, HubTandemEvent, Link, LinkWriter, TandemHubSender,
+};
+use egregore_botnet::leaf::{LeafIdentity, LeafOptions, LeafSession, LeafTandemEvent};
+use egregore_core::config::{HubConfig, LeafConfig};
+use egregore_ssh::authorized_keys::AuthorizedKeys;
+use egregore_ssh::client::{self, ClientError, LeafEvent};
+use egregore_ssh::hostkey;
+use egregore_ssh::server::{self, ChannelWriter};
+use egregore_store::doc::{self, Flags, StateDocument, UserRecord};
+use egregore_store::share::ShareDelta;
+use egregore_store::sync::{frame_chunks, frame_end, ReplayJournal, SyncAssembler};
+use egregore_store::{actor as state_actor, crypto as store_crypto, persist as store_persist};
+
+use crate::launcher::wait_for_signal;
+
+/// Tandem version stamp: (buildts, commit). Real build metadata
+/// arrives with the observability change; `0/dev` marks local builds.
+fn version_stamp() -> (u64, String) {
+    (0, "dev".to_string())
+}
+
+// ---------------------------------------------------------------------
+// Leaf side
+// ---------------------------------------------------------------------
+
+/// Single-bot child mode (`--bot <nick>`): validate the selection and
+/// run the outbound SSH transport + tandem session until
+/// SIGTERM/SIGINT.
+pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Error>> {
+    let Some(bot) = cfg.select_bot(nick) else {
+        return Err(format!(
+            "bot `{nick}` is not declared in this config (declared: {})",
+            cfg.bots
+                .iter()
+                .map(|bot| bot.nick.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    };
+
+    let leaf_key = load_leaf_identity(&cfg)?;
+    let handle = resolve_handle(&cfg);
+    // One SSH user per bot: sibling bots on one leaf connect as
+    // distinct users and must not displace each other.
+    let user = format!("{handle}/{nick}");
+
+    let hubs: Vec<(String, u16, String)> = cfg
+        .hubs
+        .iter()
+        .map(|hub| (hub.host.clone(), hub.port, hub.hostkey.clone()))
+        .collect();
+
+    let (buildts, commit) = version_stamp();
+    let identity = LeafIdentity {
+        nick: nick.to_string(),
+        buildts,
+        commit,
+        fflags: 0,
+    };
+
+    // In-memory state replica: empty until the first full sync, then
+    // swapped atomically and delta-maintained.
+    let replica = Arc::new(ArcSwap::from_pointee(StateDocument::empty()));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let transport = tokio::spawn(leaf_transport_loop(
+        hubs,
+        user.clone(),
+        identity,
+        leaf_key,
+        Arc::clone(&replica),
+        shutdown_rx,
+    ));
+
+    // IRC runtime (add-irc-client): the bot's server pool (per-bot
+    // override or the shared list), flood-safe scheduler, nick
+    // management, health. Events log for now; the channel engine
+    // (add-channel-engine) consumes them next.
+    let pool = bot.servers.clone().unwrap_or_else(|| cfg.servers.clone());
+    let mut irc_config = egregore_irc::client::ClientConfig::new(nick, pool);
+    if let Some(ircname) = bot.ircname.clone() {
+        irc_config.realname = ircname;
+    }
+    let mut irc = egregore_irc::client::IrcClient::spawn(irc_config);
+    let irc_handle = irc.handle();
+    let irc_logger = tokio::spawn({
+        let nick = nick.to_string();
+        let mut events = irc.take_events();
+        let replica = Arc::clone(&replica);
+        let mut engine = egregore_channels::engine::Engine::new(&nick);
+        async move {
+            while let Some(event) = events.recv().await {
+                report_irc_event(&nick, &event);
+                // On registration, join the replica's channels
+                // (wraith `join_chans`; private/group filtering
+                // lands with coordination).
+                if matches!(event, egregore_irc::client::Event::Registered(_)) {
+                    // The full sync may still be in flight — wait for
+                    // a non-empty replica (≤30s), then join.
+                    let replica = Arc::clone(&replica);
+                    let handle = irc_handle.clone();
+                    tokio::spawn(async move {
+                        let deadline = std::time::Instant::now()
+                            .checked_add(std::time::Duration::from_secs(30))
+                            .unwrap_or_else(std::time::Instant::now);
+                        loop {
+                            let doc = replica.load_full();
+                            if !doc.channels.is_empty() || std::time::Instant::now() > deadline {
+                                for channel in doc.channels.values() {
+                                    if !channel.dname.starts_with('#') {
+                                        continue;
+                                    }
+                                    handle.send(egregore_irc::client::Command::Send(
+                                        egregore_irc::scheduler::Dest::SERVER,
+                                        format!("JOIN {}", channel.dname),
+                                    ));
+                                }
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                    });
+                }
+                // Channel engine: enforcement decisions per event.
+                if let egregore_irc::client::Event::Line(message) = &event {
+                    let doc = replica.load_full();
+                    let actions = engine.on_irc_message(message, &doc, std::time::Instant::now());
+                    for action in actions {
+                        match action {
+                            egregore_channels::engine::Action::Send { dest, line } => {
+                                eprintln!("egregore: irc `{nick}` engine[{dest}]: {line}");
+                                irc_handle.send(egregore_irc::client::Command::Send(
+                                    map_engine_dest(dest),
+                                    line,
+                                ));
+                            }
+                            egregore_channels::engine::Action::Log(text) => {
+                                eprintln!("egregore: irc `{nick}` engine: {text}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    eprintln!(
+        "egregore: leaf bot `{nick}` (user `{user}`) linking to the hub \
+         list…"
+    );
+    wait_for_signal().await;
+    eprintln!("egregore: leaf bot `{nick}` stopping");
+    let _ = shutdown_tx.send(true);
+    irc.stop().await;
+    irc_logger.abort();
+    let _ = transport.await;
+    Ok(())
+}
+
+/// Engine dest names → scheduler destinations.
+fn map_engine_dest(dest: &str) -> egregore_irc::scheduler::Dest {
+    match dest {
+        "MODE_NEXT" => egregore_irc::scheduler::Dest::MODE_NEXT,
+        "SERVER" => egregore_irc::scheduler::Dest::SERVER,
+        "MODE" => egregore_irc::scheduler::Dest::MODE,
+        "HELP" => egregore_irc::scheduler::Dest::HELP,
+        _ => egregore_irc::scheduler::Dest::SERVER,
+    }
+}
+
+/// IRC client event diagnostics (the channel engine will take over
+/// the interesting ones).
+fn report_irc_event(nick: &str, event: &egregore_irc::client::Event) {
+    use egregore_irc::client::Event;
+    match event {
+        Event::Registered(features) => eprintln!(
+            "egregore: irc `{nick}` registered on {} ({}) [MODES={} NICKLEN={} casemap={:?}]",
+            features.network.as_deref().unwrap_or("unknown net"),
+            features.server_name,
+            features.modes,
+            features.nicklen,
+            features.casemap
+        ),
+        Event::Nick(accepted) => eprintln!("egregore: irc `{nick}` nick accepted: {accepted}"),
+        Event::NickForced(new) => eprintln!("egregore: irc `{nick}` nick forced to {new}"),
+        Event::Disconnected(reason) => eprintln!("egregore: irc `{nick}` disconnected: {reason}"),
+        Event::Rotating(where_to) => eprintln!("egregore: irc `{nick}` rotating: {where_to}"),
+        Event::Lag(secs) => eprintln!("egregore: irc `{nick}` lag {secs}s"),
+        Event::Who(entry) => eprintln!(
+            "egregore: irc `{nick}` who {}/{} = {}!{}@{} ({})",
+            entry.channel,
+            entry.nick,
+            entry.nick,
+            entry.user,
+            entry.host,
+            entry.ip.as_deref().unwrap_or("no ip")
+        ),
+        Event::WhoEnd(channel) => eprintln!("egregore: irc `{nick}` who end {channel}"),
+        Event::Line(_) => {}
+    }
+}
+
+/// Connect — run one tandem session per connection — fail over with
+/// backoff. Owns the reconnect loop; the tandem actor ends the
+/// session on stream loss (`Unlinked`).
+async fn leaf_transport_loop(
+    hubs: Vec<(String, u16, String)>,
+    user: String,
+    identity: LeafIdentity,
+    leaf_key: egregore_ssh::russh::keys::PrivateKey,
+    replica: Arc<ArcSwap<StateDocument>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    if hubs.is_empty() {
+        report_leaf_event(&LeafEvent::ConnectFailed {
+            hub: "<no hubs configured>".to_string(),
+            detail: "leaf config has an empty hub list".to_string(),
+        });
+        return;
+    }
+    let mut backoff = client::FailoverBackoff::default();
+    let mut hub_index: usize = 0;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let slot = hub_index.checked_rem(hubs.len()).unwrap_or(0);
+        hub_index = hub_index.saturating_add(1);
+        let Some((host, port, pin)) = hubs.get(slot) else {
+            break;
+        };
+        let (host, port, pin) = (host.clone(), *port, pin.clone());
+        match client::connect_hub(&host, port, &pin, &user, client::clone_key(&leaf_key)).await {
+            Ok(mut connection) => {
+                backoff.reset();
+                let hub_name = connection.hub.clone();
+                report_leaf_event(&LeafEvent::Connected {
+                    hub: hub_name.clone(),
+                    subsystems: vec![
+                        server::SUBSYSTEM_TANDEM.to_string(),
+                        server::SUBSYSTEM_SYNC.to_string(),
+                        server::SUBSYSTEM_UPDATE.to_string(),
+                    ],
+                });
+                let sync_channel = connection.take_sync();
+                match connection.take_tandem() {
+                    Some(channel) => {
+                        drive_tandem_session(
+                            channel,
+                            sync_channel,
+                            &connection,
+                            identity.clone(),
+                            Arc::clone(&replica),
+                            &mut shutdown,
+                        )
+                        .await;
+                    }
+                    None => {
+                        report_leaf_event(&LeafEvent::Disconnected {
+                            hub: hub_name,
+                            detail: "tandem channel missing".to_string(),
+                        });
+                    }
+                }
+            }
+            Err(err) => report_connect_error(&err),
+        }
+        // Backoff before the next attempt (skipped on shutdown).
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff.next_delay()) => {}
+            _ = shutdown.changed() => {}
+        }
+    }
+}
+
+/// Run one tandem session: pump leaf-actor events to the runtime,
+/// assemble the full sync into the replica, apply deltas, keep the
+/// SSH session alive, return when the session ends.
+async fn drive_tandem_session(
+    tandem: egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>,
+    sync_channel: Option<egregore_ssh::russh::Channel<egregore_ssh::russh::client::Msg>>,
+    connection: &client::HubConnection,
+    identity: LeafIdentity,
+    replica: Arc<ArcSwap<StateDocument>>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    let mut session =
+        egregore_botnet::leaf::run_leaf(tandem.into_stream(), identity, LeafOptions::default())
+            .await;
+    let hub_name = connection.hub.clone();
+
+    // Sync reader: raw bytes from the sync subsystem stream.
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let sync_reader = tokio::spawn(async move {
+        if let Some(sync) = sync_channel {
+            use tokio::io::AsyncReadExt;
+            let mut stream = sync.into_stream();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let bytes = chunk.get(..n).unwrap_or(&[]).to_vec();
+                        if sync_tx.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut assembler = SyncAssembler::new();
+    // Full-sync completion is two signals arriving in any order: the
+    // in-stream sentinel (all sync bytes delivered — per-channel
+    // ordering is guaranteed) and the tandem `s !` marker (the hub
+    // is done offering this sync). Swap only when both have arrived.
+    let mut sync_sentinel_seen = false;
+    let mut sync_marker_seen = false;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                session.stop().await;
+                connection.disconnect("leaf stopping").await;
+                sync_reader.abort();
+                return;
+            }
+            _ = tokio::time::sleep(server::KEEPALIVE_INTERVAL) => {
+                if !connection.is_alive() {
+                    report_leaf_event(&LeafEvent::Disconnected {
+                        hub: hub_name.clone(),
+                        detail: "session closed".to_string(),
+                    });
+                    break;
+                }
+                if let Err(err) = connection.keepalive().await {
+                    report_leaf_event(&LeafEvent::Disconnected {
+                        hub: hub_name.clone(),
+                        detail: err.to_string(),
+                    });
+                    break;
+                }
+            }
+            bytes = sync_rx.recv() => {
+                if let Some(bytes) = bytes {
+                    if let Err(err) = assembler.feed(&bytes) {
+                        eprintln!(
+                            "egregore: hub `{hub_name}` sync stream \
+                             desynced: {err} (waiting for the next full sync)"
+                        );
+                    }
+                    if assembler.is_complete() {
+                        sync_sentinel_seen = true;
+                    }
+                }
+                // None: sync channel closed; the tandem session may
+                // still be alive — deltas keep flowing.
+            }
+            event = session.next_event() => {
+                match event {
+                    Some(event) => {
+                        if matches!(
+                            &event,
+                            LeafTandemEvent::Frame(frame)
+                                if frame.code == "s" && frame.arg(0) == Some("!")
+                        ) {
+                            sync_marker_seen = true;
+                        }
+                        handle_leaf_tandem_event(
+                            &hub_name, &session, &replica, &mut assembler, &event,
+                        ).await;
+                        if sync_marker_seen
+                            && sync_sentinel_seen
+                            && !matches!(event, LeafTandemEvent::Unlinked { .. })
+                        {
+                            complete_full_sync(
+                                &hub_name, &session, &replica, &mut assembler,
+                            ).await;
+                            sync_marker_seen = false;
+                            sync_sentinel_seen = false;
+                        }
+                        if matches!(event, LeafTandemEvent::Unlinked { .. }) {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    session.stop().await;
+    sync_reader.abort();
+}
+
+/// Both sync-completion signals arrived: validate, swap the replica,
+/// and report readiness.
+async fn complete_full_sync(
+    hub_name: &str,
+    session: &LeafSession,
+    replica: &Arc<ArcSwap<StateDocument>>,
+    assembler: &mut SyncAssembler,
+) {
+    match assembler.finish() {
+        Ok(document) => {
+            let users = document.users.len();
+            let channels = document.channels.len();
+            let masks = document
+                .channels
+                .values()
+                .map(|channel| channel.masks.len())
+                .sum::<usize>();
+            replica.store(Arc::new(document));
+            eprintln!(
+                "egregore: state synced from `{hub_name}`: {users} \
+                 user(s), {channels} channel(s), {masks} mask(s), \
+                 schema v{}",
+                doc::SCHEMA_VERSION
+            );
+            // Report readiness — deltas may flow from here on.
+            let _ = session
+                .outbound
+                .send(Frame::new("s", &["rd", &doc::SCHEMA_VERSION.to_string()]))
+                .await;
+        }
+        Err(reason) => {
+            eprintln!(
+                "egregore: ERROR: full sync from `{hub_name}` rejected \
+                 ({reason}); keeping the current replica"
+            );
+        }
+    }
+}
+
+async fn handle_leaf_tandem_event(
+    hub_name: &str,
+    session: &LeafSession,
+    replica: &Arc<ArcSwap<StateDocument>>,
+    assembler: &mut SyncAssembler,
+    event: &LeafTandemEvent,
+) {
+    match event {
+        LeafTandemEvent::Linked {
+            hub_nick,
+            hub_version,
+            known_bots,
+        } => {
+            let version = hub_version
+                .as_ref()
+                .map(|(buildts, commit, _, _)| format!(" version {buildts}/{commit}"))
+                .unwrap_or_default();
+            let net = if known_bots.is_empty() {
+                "empty net".to_string()
+            } else {
+                format!("net: {}", known_bots.join(", "))
+            };
+            eprintln!("egregore: tandem linked to `{hub_nick}`{version} ({net}) via `{hub_name}`");
+        }
+        LeafTandemEvent::Frame(frame) => {
+            handle_hub_frame(hub_name, session, replica, assembler, frame).await;
+        }
+        LeafTandemEvent::Rtt { millis } => {
+            eprintln!("egregore: hub `{hub_name}` RTT {millis}ms");
+        }
+        LeafTandemEvent::DroppedLine { reason } => {
+            eprintln!("egregore: hub `{hub_name}` sent a bad line: {reason}");
+        }
+        LeafTandemEvent::Unlinked { reason } => {
+            eprintln!("egregore: tandem link to `{hub_name}` ended: {reason}");
+        }
+    }
+}
+
+/// Hub-originated tandem frames: share deltas plus raw logging for
+/// everything else. The `s !` completion path lives in
+/// [`complete_full_sync`] (driven by the two-signal handshake).
+async fn handle_hub_frame(
+    hub_name: &str,
+    _session: &LeafSession,
+    replica: &Arc<ArcSwap<StateDocument>>,
+    _assembler: &mut SyncAssembler,
+    frame: &Frame,
+) {
+    if frame.code != "s" {
+        eprintln!(
+            "egregore: tandem frame from hub `{hub_name}`: {}",
+            frame.render()
+        );
+        return;
+    }
+    // Control markers (`!`, `rd`) are handled by the two-signal sync
+    // handshake, not the delta path.
+    if matches!(frame.arg(0), Some("!") | Some("rd") | None) {
+        return;
+    }
+    // A share delta: apply to the replica in place.
+    match ShareDelta::parse(&frame.args) {
+        Ok(delta) => {
+            let mut next = (*replica.load_full()).clone();
+            delta.apply(&mut next);
+            replica.store(Arc::new(next));
+        }
+        Err(err) => {
+            eprintln!(
+                "egregore: hub `{hub_name}` sent a bad share frame \
+                 (`{}`): {err}",
+                frame.render()
+            );
+        }
+    }
+}
+
+fn report_connect_error(err: &ClientError) {
+    report_leaf_event(&client::connect_error_event(err));
+}
+
+fn report_leaf_event(event: &LeafEvent) {
+    match event {
+        LeafEvent::Connected { hub, subsystems } => {
+            eprintln!(
+                "egregore: linked to hub `{hub}` (subsystems: {})",
+                subsystems.join(", ")
+            );
+        }
+        LeafEvent::HostKeyMismatch {
+            hub,
+            pinned_fingerprint,
+            presented_fingerprint,
+        } => {
+            eprintln!(
+                "egregore: SECURITY: hub `{hub}` presented host key \
+                 {presented_fingerprint} but the config pins \
+                 {pinned_fingerprint}; refusing (update the `hostkey` \
+                 field deliberately if the hub key really changed)"
+            );
+        }
+        LeafEvent::AuthRejected { hub } => {
+            eprintln!(
+                "egregore: hub `{hub}` rejected our public key — is it in \
+                 the hub's authorized_keys with the right handle comment?"
+            );
+        }
+        LeafEvent::ConnectFailed { hub, detail } => {
+            eprintln!("egregore: cannot reach hub `{hub}`: {detail}");
+        }
+        LeafEvent::Disconnected { hub, detail } => {
+            eprintln!(
+                "egregore: link to hub `{hub}` lost ({detail}); \
+                 reconnecting with backoff"
+            );
+        }
+    }
+}
+
+/// Load the leaf identity key: inline `privkey` or `privkey_path`
+/// (path form enforces 0600 and Ed25519 via the hostkey loader).
+fn load_leaf_identity(
+    cfg: &LeafConfig,
+) -> Result<egregore_ssh::russh::keys::PrivateKey, Box<dyn Error>> {
+    if let Some(pem) = &cfg.privkey {
+        let key = egregore_ssh::russh::keys::PrivateKey::from_openssh(pem)
+            .map_err(|err| format!("the inline `privkey` is not a valid OpenSSH key: {err}"))?;
+        enforce_ed25519(&key)?;
+        return Ok(key);
+    }
+    let path = cfg
+        .privkey_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(""));
+    let key = hostkey::load(&path).map_err(|err| format!("cannot load `privkey_path`: {err}"))?;
+    Ok(key)
+}
+
+fn enforce_ed25519(key: &egregore_ssh::russh::keys::PrivateKey) -> Result<(), Box<dyn Error>> {
+    if key.algorithm() != egregore_ssh::russh::keys::Algorithm::Ed25519 {
+        return Err(format!("leaf identity must be Ed25519, got {}", key.algorithm()).into());
+    }
+    Ok(())
+}
+
+fn resolve_handle(cfg: &LeafConfig) -> String {
+    if let Some(handle) = cfg.handle.as_deref() {
+        return handle.to_string();
+    }
+    #[cfg(unix)]
+    {
+        match nix::unistd::gethostname() {
+            Ok(name) => name.to_string_lossy().into_owned(),
+            Err(_) => "unknown-leaf".to_string(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        "unknown-leaf".to_string()
+    }
+}
+
+/// Extract the nick suffix from an SSH user (`handle/nick`).
+fn nick_from_user(user: &str) -> Option<&str> {
+    let (_, nick) = user.rsplit_once('/')?;
+    if nick.is_empty() {
+        None
+    } else {
+        Some(nick)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Hub side
+// ---------------------------------------------------------------------
+
+/// Adapt an SSH subsystem channel writer to the botnet `LinkWriter`
+/// (the ssh crate cannot depend on the botnet crate).
+struct SshLinkWriter(Arc<ChannelWriter>);
+
+impl LinkWriter for SshLinkWriter {
+    fn write_bytes<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(self.0.write(bytes))
+    }
+
+    fn disconnect<'a>(
+        &'a self,
+        reason: String,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.0.disconnect(reason))
+    }
+}
+
+/// Hub-side replication engine state (owned by one task).
+struct SyncEngine {
+    /// Sync-subsystem writers by nick.
+    writers: HashMap<String, Arc<ChannelWriter>>,
+    /// Nicks that completed the tandem handshake.
+    linked: HashSet<String>,
+    /// Mid-resync leaves: a journal is present until the readiness
+    /// report arrives (`s rd`).
+    syncing: HashMap<String, ReplayJournal>,
+}
+
+impl SyncEngine {
+    fn new() -> Self {
+        Self {
+            writers: HashMap::new(),
+            linked: HashSet::new(),
+            syncing: HashMap::new(),
+        }
+    }
+
+    fn forget(&mut self, nick: &str) {
+        self.writers.remove(nick);
+        self.linked.remove(nick);
+        self.syncing.remove(nick);
+    }
+}
+
+/// Hub runtime: run the SSH listener, tandem core, and state store
+/// until SIGTERM/SIGINT.
+pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
+    let state_dir = cfg
+        .state
+        .path
+        .parent()
+        .map(PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let hostkey_path = state_dir.join("hostkey.ed25519");
+    let hostkey = hostkey::load_or_generate(&hostkey_path)
+        .map_err(|err| format!("host key at `{}`: {err}", hostkey_path.display()))?;
+    let hostkey_b64 = hostkey::public_key_base64(&hostkey);
+    let fingerprint = egregore_ssh::fingerprint::sha256(hostkey.public_key());
+
+    let keys = AuthorizedKeys::load(&cfg.hubs.authorized_keys_path).map_err(|err| {
+        format!(
+            "authorized_keys at `{}`: {err}",
+            cfg.hubs.authorized_keys_path.display()
+        )
+    })?;
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.hubs.port))
+        .await
+        .map_err(|err| {
+            format!(
+                "cannot bind the SSH listener on port {}: {err}",
+                cfg.hubs.port
+            )
+        })?;
+
+    eprintln!(
+        "egregore: hub `{}` up — ssh :{} ({fingerprint})",
+        cfg.hubs.name, cfg.hubs.port
+    );
+    eprintln!("egregore: pin this into leaf configs (`hostkey`): {hostkey_b64}");
+    for handle in keys.handles() {
+        eprintln!("egregore: authorized leaf: {handle}");
+    }
+    for warning in keys.warnings() {
+        eprintln!("egregore: authorized_keys warning: {warning}");
+    }
+
+    // ---- State store: secret, load, bootstrap, actor. ----
+    let secret_ref = cfg.state.master_secret_ref.clone().ok_or_else(|| {
+        "hub config needs `state.master_secret_ref` (e.g. \
+         `env:EGREGORE_MASTER_SECRET`) — the state encryption key is \
+         derived from it"
+            .to_string()
+    })?;
+    let secret = store_crypto::resolve_secret_ref(&secret_ref)
+        .map_err(|err| format!("master secret: {err}"))?;
+    let key = *store_crypto::derive_key(secret.as_str());
+
+    let report = store_persist::load_or_empty(&cfg.state.path, &key);
+    for alarm in &report.alarms {
+        eprintln!("egregore: STATE {alarm}");
+    }
+    let mut document = report.document;
+    ensure_master_admin(&mut document, &cfg)?;
+    if report.fresh {
+        eprintln!(
+            "egregore: fresh state at `{}` (schema v{})",
+            cfg.state.path.display(),
+            doc::SCHEMA_VERSION
+        );
+    } else {
+        eprintln!(
+            "egregore: state loaded from `{}` ({} user(s), {} channel(s))",
+            cfg.state.path.display(),
+            document.users.len(),
+            document.channels.len()
+        );
+    }
+
+    let (deltas_tx, deltas_rx) = tokio::sync::mpsc::channel::<ShareDelta>(256);
+    let actor = Arc::new(state_actor::run_actor(
+        document,
+        cfg.state.path.clone(),
+        key,
+        deltas_tx,
+    ));
+    // Persist immediately: a freshly loaded or bootstrapped document
+    // must exist on disk (and rotate a `~` base) before serving, so
+    // crash recovery and export always have a generation to fall
+    // back to.
+    if let Err(err) = actor.save().await {
+        eprintln!("egregore: initial state save failed: {err}");
+    }
+
+    let (buildts, commit) = version_stamp();
+    let mut tandem = egregore_botnet::hub::run_hub(
+        HubIdentity {
+            nick: cfg.hubs.name.clone(),
+            buildts,
+            commit,
+            fflags: 0,
+        },
+        HubOptions::default(),
+    )
+    .await;
+    let attach = tandem.attach.clone();
+    let sender = tandem.sender();
+
+    // Subsystem links from the SSH layer, routed by subsystem.
+    let (links_tx, links_rx) = tokio::sync::mpsc::channel::<server::SubsystemLink>(16);
+
+    let shared = std::sync::Arc::new(server::Shared::new(keys));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(256);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ssh = tokio::spawn(server::serve(
+        listener,
+        hostkey,
+        shared,
+        events_tx,
+        links_tx,
+        shutdown_rx,
+    ));
+
+    // Web management plane (§8.4): TLS-only axum behind the state
+    // actor, with a session sweeper.
+    let web_state: egregore_web::http::SharedWeb =
+        std::sync::Arc::new(egregore_web::http::WebState {
+            actor: Arc::clone(&actor),
+            hub_name: cfg.hubs.name.clone(),
+            sessions: tokio::sync::Mutex::new(egregore_web::auth::SessionStore::new()),
+            throttle: tokio::sync::Mutex::new(egregore_web::auth::LoginThrottle::new()),
+            irc_auth: tokio::sync::Mutex::new(egregore_web::irc_auth::IrcAuth::new()),
+            netview: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            tandem: sender.clone(),
+            console: std::sync::Arc::new(tokio::sync::Mutex::new(
+                egregore_web::mgmt::ConsoleHub::new(),
+            )),
+            authorized_keys_path: cfg.hubs.authorized_keys_path.clone(),
+            hostkey_path: hostkey_path.clone(),
+            hub_host: cfg.hubs.host.clone(),
+            hub_port: cfg.hubs.port,
+        });
+    let web_addr = std::net::SocketAddr::new(
+        cfg.web_listen
+            .addr
+            .parse()
+            .unwrap_or_else(|_| std::net::IpAddr::from([0, 0, 0, 0])),
+        cfg.web_listen.port,
+    );
+    let web_tls: Option<egregore_web::http::TlsMaterial> = match egregore_web::http::load_tls(
+        cfg.web_tls.as_ref().map(|tls| tls.cert.as_path()),
+        cfg.web_tls.as_ref().map(|tls| tls.key.as_path()),
+        &[cfg.hubs.host.clone(), cfg.hubs.name.clone()],
+    ) {
+        Ok(tls) => Some(tls),
+        Err(err) => {
+            eprintln!("egregore: web plane disabled ({err})");
+            None
+        }
+    };
+    let web = match web_tls {
+        Some(tls) => {
+            let state = Arc::clone(&web_state);
+            let shutdown = shutdown_tx.subscribe();
+            Some(tokio::spawn(async move {
+                if let Err(err) = egregore_web::http::serve(state, web_addr, tls, shutdown).await {
+                    eprintln!("egregore: web plane stopped: {err}");
+                }
+            }))
+        }
+        None => None,
+    };
+    let sweeper_state = Arc::clone(&web_state);
+    let sweeper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let mut sessions = sweeper_state.sessions.lock().await;
+            let reaped = sessions.sweep(std::time::Instant::now());
+            let mut irc = sweeper_state.irc_auth.lock().await;
+            let _ = irc.sweep(std::time::Instant::now());
+            if reaped > 0 {
+                eprintln!("egregore: web sessions reaped: {reaped}");
+            }
+        }
+    });
+
+    // SSH event logger.
+    let ssh_events = tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            report_hub_event(&event);
+        }
+    });
+
+    // Tandem event forwarder: logs everything, maintains the web
+    // plane's live bot view, and forwards the replication-relevant
+    // events to the engine.
+    let (engine_tx, engine_rx) = tokio::sync::mpsc::channel::<HubTandemEvent>(64);
+    let netview_state = Arc::clone(&web_state);
+    let forwarder = tokio::spawn(async move {
+        while let Some(event) = tandem.next_event().await {
+            report_hub_tandem_event(&event);
+            match &event {
+                HubTandemEvent::BotUp { nick, version } => {
+                    let rendered = version
+                        .as_ref()
+                        .map(|(buildts, commit, _, _)| format!("{buildts}/{commit}"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    netview_state.netview.lock().await.insert(
+                        nick.clone(),
+                        egregore_web::http::BotLive {
+                            version: rendered,
+                            rtt_ms: None,
+                        },
+                    );
+                }
+                HubTandemEvent::BotDown { nick, .. } | HubTandemEvent::Displaced { nick } => {
+                    netview_state.netview.lock().await.remove(nick);
+                }
+                HubTandemEvent::Rtt { nick, millis } => {
+                    let mut view = netview_state.netview.lock().await;
+                    if let Some(entry) = view.get_mut(nick) {
+                        entry.rtt_ms = Some(*millis);
+                    }
+                }
+                _ => {}
+            }
+            let relevant = match &event {
+                HubTandemEvent::BotUp { .. }
+                | HubTandemEvent::BotDown { .. }
+                | HubTandemEvent::Displaced { .. } => true,
+                HubTandemEvent::Frame { frame, .. } => frame.code == "s",
+                _ => false,
+            };
+            if relevant && engine_tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The replication engine: one task owning link routing, the sync
+    // lifecycle, delta fanout with journals, and delegated mutations.
+    let engine = tokio::spawn(replication_engine(
+        Arc::clone(&actor),
+        attach,
+        sender,
+        links_rx,
+        engine_rx,
+        deltas_rx,
+        shutdown_tx.subscribe(),
+    ));
+
+    wait_for_signal().await;
+    eprintln!("egregore: hub `{}` stopping", cfg.hubs.name);
+    let _ = shutdown_tx.send(true);
+    let _ = ssh.await;
+    engine.abort();
+    let _ = engine.await;
+    forwarder.abort();
+    ssh_events.abort();
+    sweeper.abort();
+    if let Some(web) = web {
+        web.abort();
+    }
+    // The engine task is aborted, so this Arc is unique again: final
+    // flush of dirty state.
+    match Arc::try_unwrap(actor) {
+        Ok(actor) => {
+            if let Err(err) = actor.shutdown().await {
+                eprintln!("egregore: final state save failed: {err}");
+            }
+        }
+        Err(_) => eprintln!("egregore: state actor still shared at shutdown"),
+    }
+    Ok(())
+}
+
+/// The replication engine task (hub side): routes subsystem links,
+/// runs the full-sync lifecycle, fans deltas out with per-leaf replay
+/// journals, and accepts delegated leaf mutations.
+async fn replication_engine(
+    actor: Arc<state_actor::StateActor>,
+    attach: tokio::sync::mpsc::Sender<Link>,
+    sender: TandemHubSender,
+    mut links_rx: tokio::sync::mpsc::Receiver<server::SubsystemLink>,
+    mut engine_rx: tokio::sync::mpsc::Receiver<HubTandemEvent>,
+    mut deltas_rx: tokio::sync::mpsc::Receiver<ShareDelta>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut engine = SyncEngine::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            link = links_rx.recv() => {
+                let Some(link) = link else { break };
+                match link.subsystem.as_str() {
+                    server::SUBSYSTEM_TANDEM => {
+                        // Link-peer gate (spec: bots without a bot
+                        // record carrying global op are refused): the
+                        // SSH key authenticated the leaf, the state
+                        // decides whether this bot may join the net.
+                        let nick = nick_from_user(&link.user).unwrap_or_default().to_string();
+                        let allowed = actor
+                            .snapshot()
+                            .user(&nick)
+                            .map(egregore_store::users::link_peer_allowed)
+                            .unwrap_or(false);
+                        if !allowed {
+                            eprintln!(
+                                "egregore: SECURITY: refusing link from \
+                                 `{nick}` — no bot record with `+o` (run \
+                                 `gen-leaf-config --authorize` on the hub)"
+                            );
+                            link.writer
+                                .disconnect("no bot record with channel-op access".to_string())
+                                .await;
+                            continue;
+                        }
+                        let converted = Link {
+                            user: link.user.clone(),
+                            reader: link.reader,
+                            writer: Arc::new(SshLinkWriter(link.writer)),
+                        };
+                        if attach.send(converted).await.is_err() {
+                            break;
+                        }
+                    }
+                    server::SUBSYSTEM_SYNC => {
+                        if let Some(nick) = nick_from_user(&link.user) {
+                            let nick = nick.to_string();
+                            engine.writers.insert(nick.clone(), link.writer);
+                            maybe_start_full_sync(&mut engine, &actor, &sender, &nick).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            event = engine_rx.recv() => {
+                let Some(event) = event else { continue };
+                match event {
+                    HubTandemEvent::BotUp { nick, .. } => {
+                        engine.linked.insert(nick.clone());
+                        maybe_start_full_sync(&mut engine, &actor, &sender, &nick).await;
+                    }
+                    HubTandemEvent::BotDown { nick, .. }
+                    | HubTandemEvent::Displaced { nick } => {
+                        engine.forget(&nick);
+                    }
+                    HubTandemEvent::Frame { from, frame } => {
+                        handle_leaf_share(&actor, &sender, &mut engine, &from, *frame).await;
+                    }
+                    _ => {}
+                }
+            }
+            delta = deltas_rx.recv() => {
+                let Some(delta) = delta else { break };
+                fan_out_delta(&mut engine, &sender, delta).await;
+            }
+            else => break,
+        }
+    }
+}
+
+/// Start a full sync for `nick` when both its sync writer and its
+/// tandem link are present and it is not mid-resync.
+async fn maybe_start_full_sync(
+    engine: &mut SyncEngine,
+    actor: &state_actor::StateActor,
+    sender: &TandemHubSender,
+    nick: &str,
+) {
+    if !engine.linked.contains(nick)
+        || engine.syncing.contains_key(nick)
+        || !engine.writers.contains_key(nick)
+    {
+        return;
+    }
+    let Some(writer) = engine.writers.get(nick) else {
+        return;
+    };
+    let snapshot = actor.snapshot();
+    let Ok(blob) = store_persist::serialize(&snapshot) else {
+        eprintln!("egregore: cannot serialize state for `{nick}`'s sync");
+        return;
+    };
+    let mut framed = Vec::new();
+    frame_chunks(&blob, &mut framed);
+    // In-stream sentinel first (sync-channel ordering), then the
+    // tandem marker — the leaf swaps on whichever arrives later.
+    frame_end(&mut framed);
+    if let Err(err) = writer.write(&framed).await {
+        eprintln!("egregore: full sync to `{nick}` failed: {err}");
+        return;
+    }
+    let _ = sender.send_to(nick, Frame::new("s", &["!"])).await;
+    engine
+        .syncing
+        .insert(nick.to_string(), ReplayJournal::new());
+    eprintln!(
+        "egregore: full state → `{nick}` ({} bytes, {} user(s))",
+        blob.len(),
+        snapshot.users.len()
+    );
+}
+
+/// Fan one delta out: ready links get the frame directly; mid-resync
+/// links get it journaled (flushed after readiness, 300 s TTL).
+async fn fan_out_delta(engine: &mut SyncEngine, sender: &TandemHubSender, delta: ShareDelta) {
+    let frame = Frame::from_args("s", delta.args());
+    let ready: Vec<String> = engine
+        .linked
+        .iter()
+        .filter(|nick| !engine.syncing.contains_key(*nick))
+        .cloned()
+        .collect();
+    for nick in ready {
+        let _ = sender.send_to(&nick, frame.clone()).await;
+    }
+    let now = tokio::time::Instant::now();
+    for journal in engine.syncing.values_mut() {
+        journal.expire(now);
+        journal.push(delta.clone());
+    }
+}
+
+/// Leaf-originated `s` frames: readiness reports (flush the journal)
+/// and delegated mutations (own botset / OS info / laston only —
+/// anything claiming another identity is refused and logged).
+async fn handle_leaf_share(
+    actor: &state_actor::StateActor,
+    sender: &TandemHubSender,
+    engine: &mut SyncEngine,
+    from: &str,
+    frame: Frame,
+) {
+    let sub = frame.arg(0).unwrap_or("");
+    match sub {
+        // Readiness: flush the replay journal.
+        "rd" => {
+            if let Some(mut journal) = engine.syncing.remove(from) {
+                for delta in journal.flush() {
+                    let _ = sender
+                        .send_to(from, Frame::from_args("s", delta.args()))
+                        .await;
+                }
+            }
+        }
+        // Delegated mutations: only the link's own record.
+        "a" | "c" => match ShareDelta::parse(&frame.args) {
+            Ok(delta) => {
+                let handle = match &delta {
+                    ShareDelta::SetEntry { handle, .. }
+                    | ShareDelta::RecordEntry { handle, .. } => handle.clone(),
+                    _ => {
+                        eprintln!(
+                            "egregore: link `{from}` sent non-delegatable \
+                             `s {sub}` — refused"
+                        );
+                        return;
+                    }
+                };
+                if handle != from {
+                    eprintln!(
+                        "egregore: SECURITY: link `{from}` tried a delegated \
+                         mutation on `{handle}` — refused"
+                    );
+                    return;
+                }
+                let outcome = actor
+                    .mutate(Box::new(move |doc: &mut StateDocument| {
+                        delta.apply(doc);
+                        Ok(Some(delta))
+                    }))
+                    .await;
+                if let Err(reason) = outcome {
+                    eprintln!("egregore: delegated mutation from `{from}` failed: {reason}");
+                }
+            }
+            Err(err) => {
+                eprintln!("egregore: link `{from}` sent a bad share frame: {err}");
+            }
+        },
+        other => {
+            eprintln!(
+                "egregore: link `{from}` sent unsupported `s {other}` — \
+                 leaves cannot mutate shared state"
+            );
+        }
+    }
+}
+
+/// Ensure the master admin account exists (bootstrap or config
+/// change): permanent owner `+an`, Argon2id password taken from the
+/// config at creation time only — an existing account's stored
+/// password wins (rotation is a deliberate account operation later).
+fn ensure_master_admin(
+    document: &mut StateDocument,
+    cfg: &HubConfig,
+) -> Result<(), Box<dyn Error>> {
+    if document.user_by_email(&cfg.admin_email).is_some() {
+        return Ok(());
+    }
+    let hash =
+        match (&cfg.master_password, &cfg.master_password_hash) {
+            (Some(plaintext), None) => egregore_core::crypto::hash_password(plaintext).map_err(
+                |err| -> Box<dyn Error> { format!("cannot hash master_password: {err}").into() },
+            )?,
+            (None, Some(hash)) => hash.clone(),
+            _ => {
+                return Err("hub config needs exactly one of master_password / \
+                 master_password_hash"
+                    .into());
+            }
+        };
+    let handle = doc::handle_from_email(&cfg.admin_email);
+    let mut record = UserRecord {
+        email: cfg.admin_email.to_ascii_lowercase(),
+        handle: handle.clone(),
+        flags: Flags::ADMIN
+            | Flags::OWNER
+            | Flags::MASTER
+            | Flags::OP
+            | Flags::PARTY
+            | Flags::HUBA
+            | Flags::CHUBA
+            | Flags::PERMANENT,
+        password_hash: Some(hash),
+        ..Default::default()
+    };
+    record.add_nick(&handle);
+    document.users.insert(handle.clone(), record);
+    eprintln!(
+        "egregore: bootstrapped master admin `{}` (handle `{handle}`)",
+        cfg.admin_email
+    );
+    Ok(())
+}
+
+fn report_hub_event(event: &egregore_ssh::server::HubEvent) {
+    use egregore_ssh::server::HubEvent;
+    match event {
+        HubEvent::LeafAuthenticated {
+            user,
+            handle,
+            fingerprint,
+        } => {
+            eprintln!("egregore: leaf `{user}` (handle `{handle}`) linked ({fingerprint})");
+        }
+        HubEvent::AuthRejected {
+            user,
+            fingerprint,
+            reason,
+        } => {
+            eprintln!(
+                "egregore: AUTH REJECTED user `{user}` key {fingerprint}: \
+                 {reason}"
+            );
+        }
+        HubEvent::SessionDisplaced { user, reason } => {
+            eprintln!("egregore: leaf `{user}` previous session dropped ({reason})");
+        }
+        HubEvent::SubsystemOpened { user, subsystem } => {
+            eprintln!("egregore: leaf `{user}` opened {subsystem}");
+        }
+        HubEvent::SubsystemRefused { user, subsystem } => {
+            eprintln!(
+                "egregore: leaf `{user}` subsystem `{subsystem}` refused \
+                 (not a botnet subsystem)"
+            );
+        }
+        HubEvent::ChannelData {
+            user,
+            subsystem,
+            bytes,
+        } => {
+            eprintln!(
+                "egregore: leaf `{user}` {subsystem} data ({} bytes)",
+                bytes.len()
+            );
+        }
+        HubEvent::RequestRefused { user, kind } => {
+            eprintln!("egregore: leaf `{user}` request `{kind}` refused (policy)");
+        }
+        HubEvent::LeafDisconnected { user } => {
+            eprintln!("egregore: leaf `{user}` disconnected");
+        }
+        HubEvent::ConnectionError { detail } => {
+            eprintln!("egregore: connection issue: {detail}");
+        }
+    }
+}
+
+fn report_hub_tandem_event(event: &HubTandemEvent) {
+    match event {
+        HubTandemEvent::BotUp { nick, version } => {
+            let version = version
+                .as_ref()
+                .map(|(buildts, commit, _, _)| format!(" version {buildts}/{commit}"))
+                .unwrap_or_default();
+            eprintln!("egregore: bot `{nick}` is UP{version}");
+        }
+        HubTandemEvent::BotDown { nick, reason } => {
+            eprintln!("egregore: bot `{nick}` is DOWN ({reason})");
+        }
+        HubTandemEvent::Displaced { nick } => {
+            eprintln!("egregore: bot `{nick}` displaced by a newer session");
+        }
+        HubTandemEvent::Frame { from, frame } => {
+            eprintln!("egregore: tandem frame from `{from}`: {}", frame.render());
+        }
+        HubTandemEvent::ImposterBlocked { link_nick, claimed } => {
+            eprintln!(
+                "egregore: SECURITY: link `{link_nick}` tried to speak as \
+                 `{claimed}` — blocked"
+            );
+        }
+        HubTandemEvent::HandshakeFailed { user, reason } => {
+            eprintln!("egregore: link `{user}` failed the tandem handshake: {reason}");
+        }
+        HubTandemEvent::DroppedLine { nick, reason } => {
+            eprintln!("egregore: link `{nick}` sent a bad line: {reason}");
+        }
+        HubTandemEvent::Rtt { nick, millis } => {
+            eprintln!("egregore: bot `{nick}` RTT {millis}ms");
+        }
+    }
+}

@@ -1,0 +1,40 @@
+{
+  "uid": 1005,
+  "username": "wraith",
+  "homedir": "/home/wraith",
+  "portmin": 64000,
+  "portmax": 64100,
+  "servers": [
+    "irc.choopa.net",
+    "irc.servercentral.net",
+    "efnet.port80.se",
+    "irc.homelien.no",
+    "ircs://irc.underworld.no",
+    "ircs://irc.choopa.net:9999"
+  ],
+  "privkey_path": "/var/lib/egregore/keys/leaf.ed25519",
+  "hubs": [
+    {
+      "host": "host01-roubaix.aces.global",
+      "port": 4488,
+      "hostkey": "AAAAC3NzaC1lZDI1NTE5AAAAIExAcHa2v2pZFxNbJmTQ0u0kWvAqEHsdiW2Y7fD1ySS3"
+    }
+  ],
+  "bots": [
+    {
+      "nick": "rewound",
+      "host": "+ipv6-2001-41d0-257-a00-n-b.kongfuzisays.org",
+      "ircname": "Rewound McBot"
+    },
+    {
+      "nick": "soothed",
+      "host": "+ipv6-2001-41d0-257-a00-n-c.kongfuzisays.com",
+      "ircname": "Smoothed McBot"
+    },
+    {
+      "nick": "founded",
+      "host": "+ipv6-2001-41d0-257-a00-n-e.haxor.news",
+      "ircname": "Founded McBot"
+    }
+  ]
+}

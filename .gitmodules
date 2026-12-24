@@ -1,0 +1,3 @@
+[submodule "artifacts/wraith"]
+	path = artifacts/wraith
+	url = git@github.com:wraith/wraith.git

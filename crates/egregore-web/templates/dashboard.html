@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ hub_name }} — Egregore</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+    header { display: flex; align-items: center; gap: 1rem; padding: .8rem 1.2rem; background: #1d1d1f; border-bottom: 1px solid #333; }
+    header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+    .tag { font-size: .75rem; background: #333; border-radius: 99px; padding: .15rem .6rem; }
+    .warn { background: #7b3a3a; }
+    main { padding: 1.2rem; display: grid; gap: 1.2rem; max-width: 70rem; }
+    section { background: #1d1d1f; border-radius: 12px; padding: 1rem 1.2rem; }
+    section h2 { font-size: .95rem; margin: 0 0 .8rem; color: #9cf; text-transform: uppercase; letter-spacing: .06em; }
+    table { border-collapse: collapse; width: 100%; font-size: .85rem; margin-bottom: .8rem; }
+    th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #2c2c2e; }
+    th { color: #999; font-weight: 500; }
+    form.inline { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .6rem; }
+    input, select { padding: .45rem; border-radius: 8px; border: 1px solid #444; background: #111; color: #eee; font-size: .85rem; }
+    button { padding: .45rem .9rem; border-radius: 8px; border: 0; background: #3a7bd5; color: white; font-weight: 600; cursor: pointer; font-size: .85rem; }
+    button.danger { background: #a33; }
+    .out { font-family: ui-monospace, monospace; font-size: .78rem; white-space: pre-wrap; background: #111; border-radius: 8px; padding: .6rem; min-height: 1.2rem; color: #9d9; }
+    .muted { color: #888; font-size: .8rem; }
+    code { color: #fc6; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>{{ hub_name }} · Egregore</h1>
+  {% if self_signed %}<span class="tag warn">self-signed TLS — configure web_tls</span>{% endif %}
+  {% if has_session %}<span class="tag">{{ caller_handle }} <code>{{ caller_flags }}</code></span>
+  <button onclick="api('POST','/api/v1/auth/logout',{}).then(()=>location='/login')">Log out</button>
+  {% else %}<a href="/login" style="color:#9cf">Log in</a>{% endif %}
+</header>
+<main>
+  {% if has_session %}
+  {% if is_manager %}
+  <section>
+    <h2>Users</h2>
+    <table><tr><th>handle</th><th>e-mail</th><th>flags</th><th>bot</th></tr>
+    {% for u in users %}<tr><td>{{ u.handle }}</td><td>{{ u.email }}</td><td><code>{{ u.flags }}</code></td><td>{{ u.bot }}</td>
+    <td><button onclick="delUser('{{ u.handle }}')">del</button></td></tr>{% endfor %}
+    </table>
+    <form class="inline" onsubmit="return createUser(event)">
+      <input id="nu-email" type="email" placeholder="e-mail" required size="18">
+      <input id="nu-handle" placeholder="handle" size="10">
+      <input id="nu-pass" placeholder="password (blank = none)" size="16">
+      <input id="nu-flags" placeholder="flags (e.g. o)" size="8">
+      <label><input type="checkbox" id="nu-bot"> bot</label>
+      <button>Create user</button>
+    </form>
+    <form class="inline" onsubmit="return chflags(event)">
+      <input id="cf-handle" placeholder="handle" size="10" required>
+      <input id="cf-flags" placeholder="flags" size="10" required>
+      <button>Set flags</button>
+    </form>
+    <div class="out" id="users-out"></div>
+  </section>
+
+  <section>
+    <h2>Channels</h2>
+    <table><tr><th>channel</th></tr>
+    {% for c in channels %}<tr><td>{{ c.name }}</td></tr>{% endfor %}
+    </table>
+    <form class="inline" onsubmit="return createChannel(event)">
+      <input id="ch-name" placeholder="#channel" size="14" required>
+      <button>Create channel</button>
+    </form>
+    <form class="inline" onsubmit="return chanSetting(event)">
+      <input id="cs-chan" placeholder="#channel" size="10" required>
+      <input id="cs-key" placeholder="setting" size="10" required>
+      <input id="cs-val" placeholder="value" size="10" required>
+      <button>Set</button>
+    </form>
+    <form class="inline" onsubmit="return chanGrant(event)">
+      <input id="cg-chan" placeholder="#channel" size="10" required>
+      <input id="cg-handle" placeholder="handle" size="10" required>
+      <input id="cg-flags" placeholder="chan flags (e.g. ov)" size="10" required>
+      <button>Grant</button>
+    </form>
+    <form class="inline" onsubmit="return chanUser(event)">
+      <input id="cu-chan" placeholder="#channel" size="10" required>
+      <input id="cu-email" type="email" placeholder="e-mail" size="16" required>
+      <input id="cu-flags" placeholder="chan flags" size="8">
+      <button>Add user (one-time password)</button>
+    </form>
+    <div class="out" id="chan-out"></div>
+  </section>
+
+  <section>
+    <h2>Audit</h2>
+    <table><tr><th>ts</th><th>actor</th><th>action</th><th>target</th></tr>
+    {% for a in audit %}<tr><td>{{ a.ts }}</td><td>{{ a.actor }}</td><td>{{ a.action }}</td><td>{{ a.target }}</td></tr>{% endfor %}
+    </table>
+  </section>
+  {% endif %}
+
+  <section>
+    <h2>Bots</h2>
+    <table><tr><th>bot</th><th>state</th><th>version</th><th>rtt</th></tr>
+    {% for b in botrows %}<tr><td>{{ b.nick }}</td><td>{{ b.state }}</td><td>{{ b.version }}</td><td>{{ b.rtt }}</td></tr>{% endfor %}
+    </table>
+    <form class="inline" onsubmit="return fleet(event)">
+      <input id="fl-target" placeholder="target (nick | * | ? | %group)" size="14" required>
+      <input id="fl-cmd" placeholder="command" size="20" required>
+      <label><input type="checkbox" id="fl-danger"> confirm dangerous</label>
+      <button>Send</button>
+    </form>
+    <div class="out" id="fleet-out"></div>
+  </section>
+
+  {% if is_manager %}
+  <section>
+    <h2>Enroll a leaf</h2>
+    <form class="inline" onsubmit="return enroll(event)">
+      <input id="en-handle" placeholder="bot handle" size="10" required>
+      <input id="en-nicks" placeholder="nick(s), comma-separated" size="20">
+      <button>Generate</button>
+    </form>
+    <div class="out" id="enroll-out"></div>
+  </section>
+  {% endif %}
+
+  <section>
+    <h2>Profile</h2>
+    <form class="inline" onsubmit="return changePass(event)">
+      <input id="pw-cur" type="password" placeholder="current" size="12" required>
+      <input id="pw-new" type="password" placeholder="new" size="12" required>
+      <button>Change password</button>
+    </form>
+    <form class="inline" onsubmit="return nickOp(event, true)">
+      <input id="nick" placeholder="nick" size="10" required>
+      <button>Register nick</button>
+      <button type="button" onclick="nickOp(event, false)">Unregister</button>
+    </form>
+    <form class="inline" onsubmit="return hostmaskOp(event, true)">
+      <input id="hm" placeholder="nick!user@host or CIDR" size="24" required>
+      <button>Add hostmask</button>
+      <button type="button" onclick="hostmaskOp(event, false)">Remove</button>
+    </form>
+    <div class="out" id="profile-out"></div>
+  </section>
+
+  <section>
+    <h2>Console</h2>
+    <p class="muted">The partyline console opens a WebSocket at <code>/console</code>. <a href="/console" style="color:#9cf">Open</a></p>
+  </section>
+  {% else %}
+  <section>
+    <h2>Overview</h2>
+    <p class="muted">{{ anon_counts }}. <a href="/login" style="color:#9cf">Log in</a> to manage.</p>
+  </section>
+  {% endif %}
+</main>
+<script>
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify(body || {}),
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  return {status: res.status, data};
+}
+function show(id, obj) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 1);
+}
+function createUser(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/users', {
+    email: val('nu-email'), handle: val('nu-handle') || undefined,
+    password: val('nu-pass') || null, flags: val('nu-flags') || '',
+    bot: document.getElementById('nu-bot').checked,
+  }).then(r => show('users-out', r.data));
+  return false;
+}
+function chflags(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/users/' + encodeURIComponent(val('cf-handle')) + '/flags', {flags: val('cf-flags')})
+    .then(r => show('users-out', r.data));
+  return false;
+}
+function delUser(h) {
+  api('DELETE', '/api/v1/users/' + encodeURIComponent(h)).then(r => { show('users-out', r.data); setTimeout(()=>location.reload(), 600); });
+}
+function createChannel(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/channels', {name: val('ch-name')}).then(r => show('chan-out', r.data));
+  return false;
+}
+function chanSetting(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/channels/' + encodeURIComponent(val('cs-chan')) + '/settings',
+    {key: val('cs-key'), value: val('cs-val')}).then(r => show('chan-out', r.data));
+  return false;
+}
+function chanGrant(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/channels/' + encodeURIComponent(val('cg-chan')) + '/grant',
+    {handle: val('cg-handle'), flags: val('cg-flags')}).then(r => show('chan-out', r.data));
+  return false;
+}
+function chanUser(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/channels/' + encodeURIComponent(val('cu-chan')) + '/users',
+    {email: val('cu-email'), flags: val('cu-flags') || 'v'})
+    .then(r => { show('chan-out', r.data); if (r.data.one_time_password) show('chan-out', 'ONE-TIME PASSWORD: ' + r.data.one_time_password + ' (shown once)'); });
+  return false;
+}
+function fleet(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/fleet', {
+    target: val('fl-target'), command: val('fl-cmd'),
+    confirm_dangerous: document.getElementById('fl-danger').checked,
+  }).then(r => show('fleet-out', r.data));
+  return false;
+}
+function enroll(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/enroll', {
+    handle: val('en-handle'),
+    nicks: val('en-nicks') ? val('en-nicks').split(',').map(s => s.trim()).filter(Boolean) : [],
+  }).then(r => show('enroll-out', r.data));
+  return false;
+}
+function changePass(ev) {
+  ev.preventDefault();
+  api('POST', '/api/v1/profile/password', {current: val('pw-cur'), new: val('pw-new')})
+    .then(r => show('profile-out', r.data));
+  return false;
+}
+function nickOp(ev, add) {
+  ev.preventDefault();
+  api('POST', add ? '/api/v1/profile/nicks' : '/api/v1/profile/nicks/remove', {nick: val('nick')})
+    .then(r => show('profile-out', r.data));
+  return false;
+}
+function hostmaskOp(ev, add) {
+  ev.preventDefault();
+  api('POST', add ? '/api/v1/profile/hostmasks' : '/api/v1/profile/hostmasks/remove', {hostmask: val('hm')})
+    .then(r => show('profile-out', r.data));
+  return false;
+}
+function val(id) { return document.getElementById(id).value.trim(); }
+</script>
+</body>
+</html>

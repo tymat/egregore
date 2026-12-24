@@ -1,0 +1,23 @@
+{
+  "uid": 1005,
+  "username": "egregore",
+  "packname": "mypackname",
+  "master_password_hash": "$argon2id$v=19$m=65536,t=3,p=1$REPLACE_WITH_egregore_hash_password_OUTPUT",
+  "admin_email": "admin@example.net",
+  "dccprefix": ".",
+  "hubs": {
+    "name": "hub1",
+    "host": "host01-roubaix.aces.global",
+    "port": 4488,
+    "authorized_keys_path": "/etc/egregore/authorized_keys"
+  },
+  "web_listen": { "addr": "0.0.0.0", "port": 8443 },
+  "web_tls": {
+    "cert": "/etc/letsencrypt/live/hub.example.net/fullchain.crt",
+    "key": "/etc/letsencrypt/live/hub.example.net/privkey.key"
+  },
+  "state": {
+    "path": "/var/lib/egregore/state.eg",
+    "master_secret_ref": "env:EGREGORE_MASTER_SECRET"
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "egregore-botnet"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Egregore tandem/2 botnet protocol: codec, sessions, hub and leaf actors"
+publish = false
+
+[dependencies]
+egregore-core = { path = "../egregore-core" }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

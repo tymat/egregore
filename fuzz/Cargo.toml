@@ -1,0 +1,60 @@
+[package]
+name = "egregore-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+egregore-core = { path = "../crates/egregore-core" }
+egregore-store = { path = "../crates/egregore-store" }
+egregore-irc = { path = "../crates/egregore-irc" }
+
+# Fuzzing requires nightly: `cargo +nightly fuzz run <target>`.
+# The fuzz crate is excluded from the workspace so normal
+# build/test/clippy invocations are unaffected.
+
+[[bin]]
+name = "parse_leaf"
+path = "fuzz_targets/parse_leaf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hub"
+path = "fuzz_targets/parse_hub.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_server_entry"
+path = "fuzz_targets/parse_server_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_deserialize"
+path = "fuzz_targets/state_deserialize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mask_match"
+path = "fuzz_targets/mask_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "irc_parse_line"
+path = "fuzz_targets/irc_parse_line.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,19 @@
+[package]
+name = "egregore-channels"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Egregore channel engine: settings model, mask management, flood protection, mode enforcement"
+publish = false
+
+[dependencies]
+egregore-core = { path = "../egregore-core" }
+egregore-irc = { path = "../egregore-irc" }
+egregore-store = { path = "../egregore-store" }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

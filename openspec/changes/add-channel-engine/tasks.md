@@ -1,0 +1,82 @@
+# Tasks: add-channel-engine
+
+- [x] Channel record + `default` pseudo-channel inheritance
+      (settings.rs `ChanSettings::inherit`); `chanset` parsing with
+      wraith validation bounds (full table: ban-type 0-29, caps
+      0-100, times ≤525600m, knock/flood-exempt enums, deflags);
+      `flood-*` wildcard sets all 12 thresholds; `need-*` dead
+      upstream → Ignored. `chanset *` fleet-wide owner-only gating
+      and `+private`/groups owner-only checks land with the hub-side
+      command surface (add-bot-coordination owns the partyline/DCC
+      command routing); the parsing/validation layer is complete
+- [x] Full flag set (flags.rs): 24 bits with wraith `def_chanset`
+      defaults (+enforcebans +dynamicbans +userbans +cycle
+      +userexempts +userinvites), take⇒closed+bitch interlock,
+      token parse/render
+- [x] Full settings set (settings.rs): chanmode/topic ({}→[] rewrite,
+      parsed-not-enforced as upstream)/limit(=raise, 20)/fish-key/
+      ban-type 3/caps-limit/color-limit/closed-*/voice-*/deflags
+      (revenge=react default)/knock/flood-exempt/flood-lock-time
+      120/auto-delay 5/homechan-user/protect-backup 1/flood family
+      with wraith N:T defaults (ctcp 5:30, deop 8:10, mpub 20:1,
+      mbytes 1000:1, mctcp 7:1, mjoin 6:1; bare number ⇒ 1s window)
+- [ ] Mode enforcement: **done** — deop of `+d` users; randomized
+      bitch sweeps (randint(10) method table, botbitch non-bot rule,
+      post-op bitch_sweep); ban enforcement kicks (on join and on new
+      +b); closed-channel kick/ban response. **Remaining**: sticky
+      re-add on removal, protected modes/key/limit/topic restoration,
+      server-mode bounce, desync/fake-op kicks, key fights, +take
+      sweep (massop + shuffled interleaved massdeop)
+- [x] Mask management (masks.rs): global + per-channel
+      ban/exempt/invite with `%XdXhXm` expiry (per-unit caps),
+      sticky `*reason` prefix, reasons ≤307, creators, 60s sweep,
+      exempt retention while matching, ban-type shaping (bantype.rs
+      0-29 incl. digit masking `?`/`*`, IPv4 class-C, IPv6 tail);
+      activation display
+- [x] Flood system (flood.rs + engine): per-user (pub/notice/ctcp/
+      bytes/join/nick) + mass (mpub/mbytes/mctcp/mjoin → +im lockdown
+      for flood-lock-time), caps/color offense detection; exemptions
+      in wraith order (bots, +x, flood-exempt op/voice levels);
+      punishment paths (kick / +floodban quickban per ban-type /
+      voice+moderate devoice+EVOICE). **Deferred**: private-to-bot
+      floods with auto-ignore (needs the ignore surface — wired with
+      add-bot-coordination), flood-kick/flood-deop reactive kicks and
+      massdeop deflag application (state machine present, event
+      sources land with KICK/MODE numeric feeds)
+- [x] Caps/color offense detection with punishment (engine tests)
+- [x] Auto-limiter with hysteresis (limit.rs): odd raise rounds up,
+      band = raise>>2 around the set limit, split retention, no
+      lowering path (upstream parity), zero raise disables
+- [x] Voice policy: +voice blanket on join (excludes +q), EVOICE
+      punishment state (devoice + skip until re-earned),
+      voice-moderate devoice path; voicebitch/voice-non-ident gates
+      land with role wiring (add-bot-coordination)
+- [x] Netsplit: split detection (exact 2-fragment dot heuristic),
+      wait-split 1000s retention + sweep purge, lonely-channel
+      cycling when members−split == 1; op coordination preference
+      deferred to add-bot-coordination (needs the botnet view)
+- [ ] KNOCK (710) policy; INVITE acceptance with flood guard;
+      homechan + homechan-user + bewm flow — deferred to
+      add-bot-coordination (partyline/user surfaces)
+- [ ] Closed-channel full policy (closed-invite/private variant
+      enforcement); +take sweep — core closed kick/ban done; the
+      invite/private variants and the massop/massdeop take sequence
+      land with fleet coordination
+- [ ] RBL lookup on join (reverse-IP walk, timed bans); DNS
+      resolution (+r role) with WHOX IP shortcut — needs async DNS
+      plumbing; scheduled with the leaf-side runtime follow-up
+- [ ] Fleet ops: +chan/-chan propagation (hub ShareDelta path
+      exists), slowjoin/slowpart with ±25% jitter ≥10s spacing,
+      cycle/down coordination — add-bot-coordination
+- [x] Regression tests per punishment path + hostile fixtures
+      (tests/engine.rs: bitch method table, +d deop, enforcebans
+      join/new-ban, flood kick/quickban/devoice, exemptions, caps,
+      mass-join lockdown, netsplit shapes/retention/purge/lonely
+      cycle, hostile MODE/JOIN/message volleys). **Live-verified**:
+      leaf joined replica channels after sync, hostile join from a
+      banned host produced a real penalty-paced
+      `KICK #lockdown stormer :banned` on the wire
+
+254 tests workspace-wide, clippy clean. Engine wired into
+`run_leaf_bot` (Event::Line → engine → scheduler sends; joins on
+registration after the replica fills).

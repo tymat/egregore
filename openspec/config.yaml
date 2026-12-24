@@ -1,0 +1,56 @@
+schema: spec-driven
+
+context: |
+  Project: Egregore — a modern hub-and-leaf IRC bot network in Rust,
+  feature-compatible with wraith (artifacts/wraith, vendored submodule)
+  except for connectivity, security, botnet communications, and management.
+
+  Architecture decisions (docs/ARCHITECTURE.md):
+    - Tech stack: Rust, tokio, russh (SSH-2 botnet transport), rustls,
+      axum (TLS web management), serde/JSON, tracing.
+    - Hub = SSH server + web UI + authoritative encrypted state store;
+      never connects to IRC. Leaves = IRC drones, stateless, outbound-only.
+    - Leaf enrollment: hub authorized_keys (OpenSSH format, Ed25519 only,
+      key comment = bot handle). No bot passwords on the wire.
+    - Botnet wire protocol "tandem/2": line protocol inside SSH channel,
+      wraith tandem command codes retained (c/n/pi/po/rc/s/...).
+    - Human auth: password-based. Web login = e-mail + Argon2id
+      (nickname-agnostic accounts; nicks/hostmasks are account
+      attributes; master admin bootstrapped from hub config
+      admin_email + master_password (or _hash)). IRC = HMAC-SHA256
+      challenge-response. Op cookies retained, HMAC-based.
+    - Config: JSON files, started with "egregore -c config.json" (0600).
+      Leaf: privkey inline or by path, hub list with pinned hostkeys,
+      per-bot nick/vhost/ircname, IRC server pool (top-level default,
+      per-bot override, per-entry TLS via ircs:// prefix). Hub:
+      packname, master_password (or
+      _hash), admin_email, dccprefix, hubs{name,host,port,
+      authorized_keys_path}, web_tls{cert (fullchain .crt), key}
+      with self-signed fallback + hot reload. Client config generator
+      populates host
+      keys: egregore gen-leaf-config / web enrollment wizard.
+      Never embedded in binaries.
+
+  Hard rules:
+    - No panics anywhere in production paths (no unwrap/expect/panic/;
+      clippy unwrap_used/expect_used/panic/indexing_slicing/
+      arithmetic_side_effects denied). See CONTRIBUTOR.md.
+    - All input (IRC, botnet, HTTP, config, state files) is untrusted;
+      validate at edges, degrade gracefully, never crash.
+    - Feature changes must be managed as OpenSpec changes; docs/FEATURES.md
+      is the parity contract with wraith.
+
+  Conventions:
+    - Conventional commits; cargo fmt; clippy -D warnings.
+    - Docs reference wraith source as wraith:src/path:line.
+
+rules:
+  proposal:
+    - State whether the change preserves, extends, or breaks parity with
+      docs/FEATURES.md, and cite the section.
+    - Include a "Security impact" section (threat model from
+      docs/ARCHITECTURE.md §10).
+    - Include a "Reliability impact" note (no-panic policy applies).
+  tasks:
+    - Break tasks into chunks of max 2 hours
+    - Every bug fix task includes a regression test requirement

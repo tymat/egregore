@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Egregore — login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; display: grid; place-items: center; min-height: 100vh; background: #111; color: #eee; }
+    form { background: #1d1d1f; padding: 2rem; border-radius: 12px; display: grid; gap: 1rem; width: 22rem; }
+    input { padding: .6rem; border-radius: 8px; border: 1px solid #444; background: #111; color: #eee; }
+    button { padding: .6rem; border-radius: 8px; border: 0; background: #3a7bd5; color: white; font-weight: 600; cursor: pointer; }
+    #msg { color: #e88; min-height: 1.2rem; }
+  </style>
+</head>
+<body>
+<form id="f">
+  <h2>Egregore login</h2>
+  <input id="email" type="email" placeholder="e-mail" autocomplete="username" required>
+  <input id="password" type="password" placeholder="password" autocomplete="current-password" required>
+  <div id="msg"></div>
+  <button type="submit">Log in</button>
+</form>
+<script>
+document.getElementById('f').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const email = document.getElementById('email').value;
+  const password = document.getElementById('password').value;
+  const res = await fetch('/api/v1/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({email, password}),
+    credentials: 'same-origin',
+  });
+  const body = await res.json().catch(() => ({}));
+  if (res.ok && body.ok) {
+    window.location = '/';
+  } else {
+    document.getElementById('msg').textContent = body.error || 'login failed';
+  }
+});
+</script>
+</body>
+</html>

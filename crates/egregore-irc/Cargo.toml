@@ -1,0 +1,24 @@
+[package]
+name = "egregore-irc"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Egregore IRC client runtime: server pool, capability negotiation, flood-safe scheduler, nick management"
+publish = false
+
+[dependencies]
+egregore-core = { path = "../egregore-core" }
+futures-util = "0.3"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "net", "macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

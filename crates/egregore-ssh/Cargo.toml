@@ -1,0 +1,22 @@
+[package]
+name = "egregore-ssh"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Egregore SSH botnet transport: hub server, leaf client, key management"
+publish = false
+
+[dependencies]
+egregore-core = { path = "../egregore-core" }
+russh = "0.53"
+# rand 0.8: russh 0.53's key generation binds rand_core 0.6 traits.
+rand = "0.8"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net"] }
+
+[lints]
+workspace = true
