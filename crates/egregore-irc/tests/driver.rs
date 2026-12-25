@@ -247,3 +247,26 @@ async fn poison_lines_never_kill_the_driver() {
     assert!(lines.iter().any(|l| l.starts_with("PONG")), "{lines:?}");
     client.stop().await;
 }
+
+#[tokio::test]
+async fn server_password_sends_pass_first() {
+    let ircd = MockIrcd::start().await;
+    let mut cfg = config(ircd.port, "passbot");
+    cfg.pool = vec![egregore_core::config::ServerEntry {
+        host: "127.0.0.1".to_string(),
+        port: ircd.port,
+        tls: false,
+        password: Some("s3cret-pass".to_string()),
+    }];
+    let mut client = IrcClient::spawn(cfg);
+    until(&mut client, |e| matches!(e, Event::Registered(_))).await;
+    // PASS must be the first line on the wire, ahead of NICK/USER.
+    let got = ircd.received();
+    let first = got.iter().find(|l| !l.is_empty());
+    assert!(
+        matches!(first, Some(l) if l.starts_with("PASS s3cret-pass")),
+        "PASS must precede NICK/USER: {got:?}"
+    );
+    assert!(got.iter().any(|l| l.starts_with("NICK passbot")), "{got:?}");
+    client.stop().await;
+}

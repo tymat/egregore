@@ -369,7 +369,11 @@ async fn run(
             }
         };
         pool.mark_ok();
-        // The session runs until it ends for any reason.
+        // The session runs until it ends for any reason. The server
+        // password rides along: wraith queues `PASS <pass>` ahead of
+        // NICK/USER (servmsg.cc) — on services ircds (Libera, Ergo,
+        // Atheme) the server password doubles as NickServ auth.
+        let server_password = entry.password.clone();
         let outcome = run_session(
             Arc::clone(&config),
             stream,
@@ -377,6 +381,7 @@ async fn run(
             &mut commands,
             &mut shutdown,
             &mut pool,
+            server_password,
         )
         .await;
         let reason = match outcome {
@@ -411,6 +416,7 @@ async fn run_session(
     commands: &mut mpsc::Receiver<Command>,
     shutdown: &mut watch::Receiver<bool>,
     pool: &mut ServerPool,
+    server_password: Option<String>,
 ) -> SessionEnd {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = LineReader::new(read_half);
@@ -437,7 +443,15 @@ async fn run_session(
         announced: false,
     };
     // Registration goes out through the scheduler (wraith queues
-    // PASS/NICK/USER on DP_MODE).
+    // PASS/NICK/USER on DP_MODE); PASS only when a server password is
+    // configured, and strictly first.
+    if let Some(password) = server_password.as_deref() {
+        let _ = session.scheduler.enqueue(
+            Dest::MODE,
+            &format!("PASS {password}"),
+            std::time::Instant::now(),
+        );
+    }
     let _ = session.scheduler.enqueue(
         Dest::MODE,
         &format!("NICK {}", session.nicks.current()),
