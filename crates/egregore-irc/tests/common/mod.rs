@@ -269,6 +269,11 @@ async fn serve_client(
                     }
                     let _ = tx.send(line);
                 }
+                // End of MOTD: real ircds always send 376 (or 422
+                // when the MOTD file is missing) after the burst.
+                let _ = tx.send(format!(
+                    ":irc.example.net 376 {nick} :End of /MOTD command."
+                ));
                 for extra in &script.on_registration {
                     let _ = tx.send(extra.replace("{nick}", &nick));
                 }

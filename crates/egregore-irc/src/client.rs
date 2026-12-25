@@ -679,7 +679,10 @@ async fn dispatch(session: &mut Session, events: &EventSink, message: Message) -
             if session.features.penalty {
                 session.scheduler.set_penalties(true);
             }
-            session.maybe_announce(events).await;
+            // NOTE: no announce here — 005 bursts span several lines
+            // (Ergo sends NETWORK on the second), so the Registered
+            // event fires at end-of-MOTD (376/422) with the complete
+            // feature set.
             // DEAF/CALLERID self-management.
             if let (Some(deaf), true) = (session.features.deaf, deaf_wanted(session)) {
                 if !session.in_deaf {

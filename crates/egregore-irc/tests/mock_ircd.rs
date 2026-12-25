@@ -31,6 +31,10 @@ async fn registers_and_bursts_isupport() {
         "{lines:?}"
     );
     assert!(lines[2].contains("005 testbot MODES=4"), "{lines:?}");
+    // Line 3 is the MOTD end (burst completion).
+    let mut motd_end = String::new();
+    reader.read_line(&mut motd_end).await.unwrap();
+    assert!(motd_end.contains("376 testbot"), "{motd_end:?}");
     // PING/PONG round-trip.
     write_all(&mut write_half, "PING :tok").await;
     let mut pong = String::new();
@@ -69,6 +73,10 @@ async fn scripted_433_and_push() {
     let mut welcome = String::new();
     reader.read_line(&mut welcome).await.unwrap();
     assert!(welcome.contains("001 testbot_"), "{welcome:?}");
+    // MOTD end, then the scripted push.
+    let mut motd_end = String::new();
+    reader.read_line(&mut motd_end).await.unwrap();
+    assert!(motd_end.contains("376 testbot_"), "{motd_end:?}");
     let mut pushed = String::new();
     reader.read_line(&mut pushed).await.unwrap();
     assert!(pushed.contains("testbot_ pushed-after-001"), "{pushed:?}");
