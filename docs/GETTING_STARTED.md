@@ -23,14 +23,28 @@ and config here has been run against a real IRCd (Ergo 2.7).
 
 ## 2. Build
 
+Both paths produce the same self-contained `egregore` binary; pick
+one and use the matching run instructions in §3–§4.
+
+**With Docker:**
+
 ```sh
 git clone https://github.com/tymat/egregore
 cd egregore
 docker build -t egregore:latest .        # release image
 ```
 
-(Or build the binary directly: `cargo build --release` — the
-`egregore` binary is self-contained.)
+**Native (any platform with a Rust toolchain):**
+
+```sh
+git clone https://github.com/tymat/egregore
+cd egregore
+cargo build --release                   # stable toolchain; no nightly needed
+sudo install -m 0755 target/release/egregore /usr/local/bin/egregore
+```
+
+The binary is static in behavior (no runtime files beyond what the
+configs reference), so copying it to other hosts is fine.
 
 ## 3. Start a hub
 
@@ -59,7 +73,10 @@ EOF
 chmod 600 /srv/egregore/hub.json
 ```
 
-Run it (the hub refuses to run as root — use a normal user):
+Run it. The hub **refuses to run as root** — use a normal user (or a
+container with a non-root user, which the image already is).
+
+**With Docker:**
 
 ```sh
 export EGREGORE_MASTER_SECRET="$(openssl rand -hex 32)"   # state encryption key
@@ -68,7 +85,17 @@ docker run -d --name egregore-hub \
   -e EGREGORE_MASTER_SECRET \
   -v /srv/egregore:/srv/egregore \
   egregore:latest -c /srv/egregore/hub.json
+docker logs -f egregore-hub        # watch the first-run lines below
 ```
+
+**Native:**
+
+```sh
+export EGREGORE_MASTER_SECRET="$(openssl rand -hex 32)"   # state encryption key
+egregore -c /srv/egregore/hub.json
+```
+
+(For a persistent install, see the systemd units in §4.1.)
 
 Expected first-run logs:
 
@@ -93,6 +120,17 @@ Each IRC bot runs as its own supervised process on a **leaf**. The
 fastest path is the CLI (run on the hub, **while the hub is
 stopped** — a running hub holds state in memory and would clobber
 disk-side provisioning):
+
+**Native:**
+
+```sh
+EGREGORE_MASTER_SECRET=<same secret as the hub> \
+egregore -c /srv/egregore/hub.json gen-leaf-config \
+  --nick Athena --handle shell1 --authorize \
+  --out /srv/egregore-leaf.json --keydir /srv/egregore
+```
+
+**With Docker** (same command wrapped):
 
 ```sh
 docker run --rm -e EGREGORE_MASTER_SECRET \
@@ -121,11 +159,22 @@ the IRC servers (the generator emits an empty list):
 }
 ```
 
-Run the leaf (chmod 600 the config — it references key material):
+Run the leaf (chmod 600 the config — it references key material).
+
+**Native:**
 
 ```sh
 chmod 600 /etc/egregore/leaf.json /etc/egregore/shell1.ed25519
 egregore -c /etc/egregore/leaf.json
+```
+
+**With Docker:**
+
+```sh
+docker run -d --name egregore-leaf \
+  -v /etc/egregore:/etc/egregore \
+  --restart unless-stopped \
+  egregore:latest -c /etc/egregore/leaf.json
 ```
 
 With multiple `bots` entries, that one command launches and
@@ -152,6 +201,63 @@ And on the hub: `bot \`Athena\` is UP`, `full state → \`Athena\``,
 then RTT lines every keepalive. If a leaf's bot is refused with
 `no bot record with \`+o\``, re-run `gen-leaf-config --authorize`
 (hub stopped) — the link gate requires the bot record.
+
+### 4.1. Keeping it running (non-Docker)
+
+systemd units for both roles. The processes handle SIGTERM
+gracefully (hub persists state, exits 0; leaves drop the IRC
+connection without parting), so a plain `Type=simple` unit is enough:
+
+**Hub** — `/etc/systemd/system/egregore-hub.service`:
+
+```ini
+[Unit]
+Description=Egregore hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=egregore
+Group=egregore
+Environment=EGREGORE_MASTER_SECRET=<secret>   # or EnvironmentFile=/etc/egregore/secret
+ExecStart=/usr/local/bin/egregore -c /srv/egregore/hub.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**Leaf** — `/etc/systemd/system/egregore-leaf.service`:
+
+```ini
+[Unit]
+Description=Egregore leaf (Athena)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=egregore
+Group=egregore
+ExecStart=/usr/local/bin/egregore -c /etc/egregore/leaf.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo useradd --system --home /srv/egregore egregore
+sudo systemctl daemon-reload
+sudo systemctl enable --now egregore-hub      # on the hub host
+sudo systemctl enable --now egregore-leaf     # on each leaf host
+journalctl -u egregore-hub -f                 # follow the logs
+```
+
+(Docker users get the equivalent from `--restart unless-stopped`;
+the in-process launcher already supervises per-bot children, so one
+unit per host is enough regardless of bot count.)
 
 ## 5. IRC servers and services
 
