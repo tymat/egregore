@@ -10,23 +10,20 @@ feature parity with wraith's considerable IRC/channel-management toolkit
 while replacing everything about how a botnet is built, secured, and
 managed.
 
-```
-                        ┌─────────────────────────────┐
-                        │            HUB              │
-                        │  • SSH server (bot uplink)   │
-                        │  • TLS web management UI     │
-                        │  • Authoritative userfile    │
-                        │  • Never connects to IRC     │
-                        └──────────┬──────────────────┘
-                 SSH (key-auth) │  │  │
-              ┌─────────────────┘  │  └────────────────┐
-              │                    │                    │
-        ┌─────┴─────┐        ┌─────┴─────┐        ┌─────┴─────┐
-        │   LEAF    │        │   LEAF    │        │   LEAF    │
-        │ IRC drone │        │ IRC drone │        │ IRC drone │
-        └─────┬─────┘        └─────┬─────┘        └─────┬─────┘
-              │                    │                    │
-           IRC network ────────────┴────────── your channels
+```mermaid
+flowchart TB
+    HUB["<b>HUB</b><br/>• SSH server (bot uplink)<br/>• TLS web management UI<br/>• Authoritative userfile<br/>• Never connects to IRC"]
+    LEAF1["<b>LEAF</b><br/>IRC drone"]
+    LEAF2["<b>LEAF</b><br/>IRC drone"]
+    LEAF3["<b>LEAF</b><br/>IRC drone"]
+    IRC(["<b>IRC network</b> — your channels"])
+
+    LEAF1 -- "SSH (key-auth)" --> HUB
+    LEAF2 -- "SSH (key-auth)" --> HUB
+    LEAF3 -- "SSH (key-auth)" --> HUB
+    LEAF1 --- IRC
+    LEAF2 --- IRC
+    LEAF3 --- IRC
 ```
 
 ## Why Egregore?
