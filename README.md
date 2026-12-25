@@ -77,6 +77,7 @@ Nothing about IRC itself was wrong — so the entire IRC-facing feature set
 
 | Document | Contents |
 |---|---|
+| [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) | **Start here** — build a hub, enroll leaves, manage channels |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Complete system architecture |
 | [docs/FEATURES.md](docs/FEATURES.md) | Complete feature set (wraith parity + modernization) |
 | [CONTRIBUTOR.md](CONTRIBUTOR.md) | Contribution guide and coding rules |
@@ -87,10 +88,14 @@ Specifications, deliverables, and acceptance criteria are managed with
 
 ## Status
 
-**Design phase.** The specification set is being authored; implementation
-has not begun. The wraith reference source is vendored as a submodule at
-`artifacts/wraith` and is used as the authoritative feature-parity
-reference.
+**Implemented.** All 14 OpenSpec changes are complete — config schema,
+SSH botnet transport, tandem protocol, encrypted state store,
+users/flags, web auth + GUI, IRC client, channel engine, bot
+coordination, CTCP cloaking, signed fleet updates, observability, and
+reliability hardening — with unit/integration tests and live end-to-end
+verification, including against a real IRCd (Ergo). The wraith
+reference source remains vendored as a submodule at `artifacts/wraith`
+as the authoritative feature-parity reference.
 
 ## License
 

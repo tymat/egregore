@@ -1,0 +1,248 @@
+# Getting Started with Egregore
+
+Egregore is an IRC bot network: a **hub** (encrypted state store, SSH
+botnet, TLS web console) supervising any number of **leaves** (one
+process per bot) that live on IRC and enforce channel policy. It is a
+modernized wraith successor — see `docs/FEATURES.md` for the parity
+contract and `docs/ARCHITECTURE.md` for design.
+
+This guide walks a working deployment up from nothing. Every command
+and config here has been run against a real IRCd (Ergo 2.7).
+
+---
+
+## 1. Requirements
+
+- Docker (simplest), or a Rust toolchain to build the `egregore`
+  binary yourself.
+- An IRC network the bots can reach. Any standard ircd works; on
+  services networks (Libera, Ergo, Atheme) the **server
+  password doubles as NickServ auth** — see §5.
+- Outbound TCP from leaves to the hub's SSH port (4488). Leaves never
+  listen.
+
+## 2. Build
+
+```sh
+git clone https://github.com/tymat/egregore
+cd egregore
+docker build -t egregore:latest .        # release image
+```
+
+(Or build the binary directly: `cargo build --release` — the
+`egregore` binary is self-contained.)
+
+## 3. Start a hub
+
+Create a state directory and hub config. The file **must be mode
+0600** (it carries credentials — the loader refuses otherwise):
+
+```sh
+mkdir -p /srv/egregore/state
+cat > /srv/egregore/hub.json <<'EOF'
+{
+  "hubs": {
+    "name": "myhub",
+    "host": "hub.example.org",
+    "port": 4488,
+    "authorized_keys_path": "/srv/egregore/authorized_keys"
+  },
+  "web_listen": { "addr": "0.0.0.0", "port": 8443 },
+  "admin_email": "you@example.org",
+  "master_password": "change-me-now",
+  "state": {
+    "path": "/srv/egregore/state/egregore.state",
+    "master_secret_ref": "env:EGREGORE_MASTER_SECRET"
+  }
+}
+EOF
+chmod 600 /srv/egregore/hub.json
+```
+
+Run it (the hub refuses to run as root — use a normal user):
+
+```sh
+export EGREGORE_MASTER_SECRET="$(openssl rand -hex 32)"   # state encryption key
+docker run -d --name egregore-hub \
+  -p 4488:4488 -p 8443:8443 \
+  -e EGREGORE_MASTER_SECRET \
+  -v /srv/egregore:/srv/egregore \
+  egregore:latest -c /srv/egregore/hub.json
+```
+
+Expected first-run logs:
+
+```
+egregore: hub `myhub` up — ssh :4488 (SHA256:…)
+egregore: pin this into leaf configs (`hostkey`): AAAAC3NzaC1lZDI1NTE5…
+egregore: bootstrapped master admin `you@example.org` (handle `admin`)
+egregore: fresh state at `/srv/egregore/state/egregore.state` (schema v1)
+egregore: web plane on https://0.0.0.0:8443 with a SELF-SIGNED certificate
+```
+
+**Save the `hostkey` line** — leaves pin it and refuse a changed key.
+
+Log in at `https://<host>:8443/` with the admin e-mail and
+`master_password`. (Self-signed certificate until you configure
+`web_tls`.) Web sessions are in-memory; a hub restart logs everyone
+out — nothing is lost, just re-login.
+
+## 4. Add bots and channels
+
+Each IRC bot runs as its own supervised process on a **leaf**. The
+fastest path is the CLI (run on the hub, **while the hub is
+stopped** — a running hub holds state in memory and would clobber
+disk-side provisioning):
+
+```sh
+docker run --rm -e EGREGORE_MASTER_SECRET \
+  -v /srv/egregore:/srv/egregore \
+  --entrypoint sh egregore:latest -c \
+  'egregore -c /srv/egregore/hub.json gen-leaf-config \
+     --nick Athena --handle shell1 --authorize \
+     --out /srv/egregore-leaf.json --keydir /srv/egregore'
+```
+
+That generates the leaf keypair, appends the authorized_keys entry,
+and provisions the bot records (global op — required for linking).
+On a **running** hub, use the web console's enrollment wizard
+(`POST /api/v1/enroll`) instead — it does the same safely.
+
+Copy `egregore-leaf.json` + `shell1.ed25519` to the leaf host and add
+the IRC servers (the generator emits an empty list):
+
+```json
+{
+  "handle": "shell1",
+  "privkey_path": "/etc/egregore/shell1.ed25519",
+  "hubs": [{ "host": "hub.example.org", "port": 4488, "hostkey": "AAAAC3…" }],
+  "servers": ["irc.example.net:6697"],
+  "bots": [{ "nick": "Athena" }]
+}
+```
+
+Run the leaf (chmod 600 the config — it references key material):
+
+```sh
+chmod 600 /etc/egregore/leaf.json /etc/egregore/shell1.ed25519
+egregore -c /etc/egregore/leaf.json
+```
+
+With multiple `bots` entries, that one command launches and
+supervises one process per bot (exponential-backoff restarts,
+SIGTERM-propagating graceful stop). `--check` validates a config
+without running.
+
+Finally, create the channels to manage (web console → channels, or
+`POST /api/v1/channels`). Channels live in the hub's state; leaves
+see them via the encrypted sync and **slowjoin** them (one channel
+per 10s, jittered — wraith parity).
+
+Expected leaf logs:
+
+```
+egregore: leaf bot `Athena` (user `shell1/Athena`) linking to the hub list…
+egregore: linked to hub `…` (subsystems: tandem, egregore-sync@egregore, egregore-update@egregore)
+egregore: state synced from `…`: 3 user(s), 1 channel(s), …
+egregore: irc `Athena` registered on ExampleNet (…) [MODES=… NICKLEN=…]
+egregore: irc `Athena` slowjoin: #lab
+```
+
+And on the hub: `bot \`Athena\` is UP`, `full state → \`Athena\``,
+then RTT lines every keepalive. If a leaf's bot is refused with
+`no bot record with \`+o\``, re-run `gen-leaf-config --authorize`
+(hub stopped) — the link gate requires the bot record.
+
+## 5. IRC servers and services
+
+Server entries are `[ircs://]host[:port[:password]]`:
+
+- `ircs://` selects TLS (default port 6697); plain defaults to 6697→6667.
+- The optional password is sent as `PASS` **before** NICK/USER —
+  wraith parity. On services networks that password **is NickServ
+  auth**: `ircs://irc.libera.chat:6697:your-nickserv-password`.
+
+Bots hold their nick with MONITOR/ISON regain and BX-style rotation.
+There is no SASL (wraith has none either) — SASL-mandatory networks
+are not supported yet.
+
+The first bot to join an empty channel creates it and gets op; from
+there the fleet coordinates ops itself (`gi o` get-in, cookie
+verification, mass-deop takeover detection — see
+`docs/ARCHITECTURE.md`).
+
+## 6. Day-2 operations
+
+All via the web console or `https://<hub>:8443/api/v1/…`:
+
+| Surface | What |
+|---|---|
+| `/api/v1/fleet` | Fleet commands per bot: `status`, `say …`, `who #c`, `jump host:port`, `cycle #c`, `down`, `trace`. Dangerous words (`die`, `restart`, `jump`, `rollback`, …) need `confirm_dangerous: true`. |
+| `/api/v1/fleet/versions` | Live build/commit/RTT matrix. |
+| `/api/v1/fleet/deploy` | Signed binary rollout (see §7). |
+| `/api/v1/debug/{timers,connections,dns,traffic}` | Operational introspection (manager-gated). |
+| `/metrics` | Prometheus text — enable with `"metrics_enabled": true` in the hub config; otherwise admin-gated. |
+| `/api/v1/audit` | Every privileged action. |
+
+Console traffic (`/console`) is the partyline: fleet replies, NET
+ALARMS, and forwarded leaf telemetry land there, filtered by your
+per-user console classes (`/api/v1/profile/console-flags`, wraith
+one-letter classes).
+
+**What the system does when things break** (all live-verified):
+leaves reconnect with exponential backoff + jitter; a leaf killed
+with `kill -9` mid-sync converges on restart via a full state sync;
+SIGTERM on the hub persists state and exits 0 (previous generation
+rotates to `<state>~`); leaves never PART on shutdown (silent-rejoin
+parity); a flapping hub link trips a **restart-storm degrade** —
+enforcement suspends, IRC links stay, an alarm hits the console —
+and lifts after a stable minute.
+
+## 7. Signed fleet updates (optional)
+
+1. Pin a release key in **both** hub and leaf configs:
+   `"release_key": "<64-hex verifying key>"`.
+2. Build a release binary, sign it on any machine:
+   `egregore sign-artifact --seed <64-hex seed> ./egregore > egregore.sig`
+   (the tool prints the verifying key to pin).
+3. Upload via `POST /api/v1/fleet/deploy`
+   (`artifact_b64`, `sig`, `version`, `target`).
+4. The hub verifies **before storing**; tampered artifacts are
+   rejected with a SECURITY log and nothing touches disk. Leaves
+   verify again, install atomically, and re-exec — rolling back is
+   `egregore rollback` or `POST /api/v1/fleet/rollback`.
+
+## 8. Production hardening checklist
+
+- [ ] Replace `master_password` with `"master_password_hash"`:
+      `egregore hash-password` (read from stdin), file stays 0600.
+- [ ] Configure real TLS: `"web_tls": { "cert": "…", "key": "…" }`
+      (hot-reloaded on mtime change; a bad reload keeps the old cert).
+- [ ] Keep `EGREGORE_MASTER_SECRET` in a secret manager — losing it
+      loses the state file; it can also be an env-reference of your
+      own (`master_secret_ref`).
+- [ ] Back up the state directory; `egregore -c hub.json
+      export-state` decrypts to JSON (secret required) for
+      inspection/migration, `import-state` restores atomically.
+- [ ] Leave `metrics_enabled` off unless you intend to scrape.
+- [ ] Run containers as a non-root user (the binary refuses root).
+
+## 9. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `config file has mode 644 but contains key material` | `chmod 600` the config. |
+| `refuses to run as root` | Run as a normal user / container user. |
+| Leaf: `no bot record with +o` | Bot record missing — re-run `gen-leaf-config --authorize` (hub stopped) or use the web wizard. |
+| Leaf never joins channels | Channels must exist in hub state first (web console); leaves only join what they synced. |
+| `cannot reach hub` from a fresh leaf | Check the `hostkey` pin and the SSH port; the hub prints the exact pin on startup. |
+| Provisioning "didn't stick" | You ran `gen-leaf-config --authorize` while the hub was running. Stop, re-run, start. |
+| `servers: []` in a fresh leaf config | Expected — the generator can't know your IRC network; fill it in. |
+| Bot online but not opped | Empty channels grant op to the creator; on taken-over channels the get-in machinery needs a second fleet bot with op. |
+| Web login fails after hub restart | Sessions are in-memory by design — log in again. |
+
+---
+
+*For the full feature contract see `docs/FEATURES.md`; for internals,
+`docs/ARCHITECTURE.md`; for the IRC-hostmask login flow,
+`docs/irc-auth.md`.*
