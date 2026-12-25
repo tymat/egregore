@@ -20,6 +20,7 @@ fn entry(port: u16) -> ServerEntry {
         port,
         tls: false,
         password: None,
+        family: egregore_core::config::Family::Any,
     }
 }
 
@@ -257,6 +258,7 @@ async fn server_password_sends_pass_first() {
         port: ircd.port,
         tls: false,
         password: Some("s3cret-pass".to_string()),
+        family: egregore_core::config::Family::Any,
     }];
     let mut client = IrcClient::spawn(cfg);
     until(&mut client, |e| matches!(e, Event::Registered(_))).await;

@@ -139,7 +139,21 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
     // management, health. The channel engine consumes every line;
     // coordination frames from the hub and a 10s tick (sweep, role
     // rebalance, cookie-key refresh) join the same loop.
-    let pool = bot.servers.clone().unwrap_or_else(|| cfg.servers.clone());
+    let mut pool = bot.servers.clone().unwrap_or_else(|| cfg.servers.clone());
+    // Bot-level family preference (wraith `net.v6`): stamp entries
+    // that don't carry an explicit family scheme.
+    if let Some(prefer_v6) = bot.ipv6 {
+        let forced = if prefer_v6 {
+            egregore_core::config::Family::V6
+        } else {
+            egregore_core::config::Family::V4
+        };
+        for entry in pool.iter_mut() {
+            if entry.family == egregore_core::config::Family::Any {
+                entry.family = forced;
+            }
+        }
+    }
     let mut irc_config = egregore_irc::client::ClientConfig::new(nick, pool);
     if let Some(ircname) = bot.ircname.clone() {
         irc_config.realname = ircname;

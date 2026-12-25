@@ -103,6 +103,12 @@ enum Command {
         /// the hub will clobber this provisioning on its next save).
         #[arg(long)]
         force: bool,
+        /// Stamp a vhost into every generated bot entry
+        /// (`--vhost +2001:db8::10`), or per nick
+        /// (`--vhost Athena=+2001:db8::10`). Repeatable; wraith
+        /// convention: a leading `+` selects IPv6.
+        #[arg(long = "vhost", value_name = "SPEC")]
+        vhosts: Vec<String>,
     },
     /// Restore the retained previous binary (fleet updates §14).
     Rollback,
@@ -175,6 +181,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             via,
             insecure_tls: _,
             force,
+            vhosts,
         }) => {
             // --via enrolls over the hub's web API (async; handled at
             // the top of async_main); the direct path needs -c and
@@ -193,6 +200,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     keydir,
                     *authorize,
                     *force,
+                    vhosts,
                 );
             }
         }
@@ -233,6 +241,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         keydir,
         via,
         insecure_tls,
+        vhosts,
         ..
     }) = cli.command.as_ref()
     {
@@ -244,6 +253,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 out.as_deref(),
                 keydir,
                 *insecure_tls,
+                vhosts,
             )
             .await;
         }
@@ -463,6 +473,22 @@ fn cmd_rollback() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `egregore -c <hub> gen-leaf-config`: complete leaf config with the
 /// real host key populated; `--authorize` appends the key.
+/// Split `--vhost` args into (default-for-all, per-nick). `SPEC` or
+/// `nick=SPEC`; a nick-specific spec wins over the blanket one.
+fn split_vhosts(specs: &[String]) -> (Option<String>, std::collections::HashMap<String, String>) {
+    let mut blanket = None;
+    let mut per_nick = std::collections::HashMap::new();
+    for spec in specs {
+        match spec.split_once('=') {
+            Some((nick, vhost)) => {
+                per_nick.insert(nick.to_string(), vhost.to_string());
+            }
+            None => blanket = Some(spec.clone()),
+        }
+    }
+    (blanket, per_nick)
+}
+
 fn cmd_gen_leaf_config(
     config_path: &std::path::Path,
     nicks: &[String],
@@ -471,6 +497,7 @@ fn cmd_gen_leaf_config(
     keydir: &std::path::Path,
     authorize: bool,
     force: bool,
+    vhosts: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let role = config::load(config_path)?;
     let Role::Hub(hub_cfg) = role else {
@@ -521,9 +548,21 @@ fn cmd_gen_leaf_config(
     egregore_ssh::hostkey::save(&key_path, &leaf_key)
         .map_err(|err| format!("cannot write `{}`: {err}", key_path.display()))?;
 
+    let (blanket_vhost, per_nick_vhosts) = split_vhosts(vhosts);
     let bots: Vec<serde_json::Value> = nicks
         .iter()
-        .map(|nick| serde_json::json!({ "nick": nick }))
+        .map(|nick| {
+            let vhost = per_nick_vhosts
+                .get(nick)
+                .or(blanket_vhost.as_ref())
+                .cloned();
+            match vhost {
+                Some(vhost) => {
+                    serde_json::json!({ "nick": nick, "host": vhost })
+                }
+                None => serde_json::json!({ "nick": nick }),
+            }
+        })
         .collect();
     let leaf_config = serde_json::json!({
         "handle": handle,
@@ -656,6 +695,7 @@ async fn cmd_enroll_via_api(
     out: Option<&std::path::Path>,
     keydir: &std::path::Path,
     insecure_tls: bool,
+    vhosts: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let handle = handle.map(str::to_string).unwrap_or_else(|| {
         format!(
@@ -715,9 +755,15 @@ async fn cmd_enroll_via_api(
         return Err(format!("login failed: HTTP {}", login.status()).into());
     }
 
+    let (blanket_vhost, per_nick_vhosts) = split_vhosts(vhosts);
     let enroll = client
         .post(format!("{base}/api/v1/enroll"))
-        .json(&serde_json::json!({ "handle": handle, "nicks": nicks }))
+        .json(&serde_json::json!({
+            "handle": handle,
+            "nicks": nicks,
+            "vhost": blanket_vhost,
+            "vhost_by_nick": per_nick_vhosts,
+        }))
         .send()
         .await
         .map_err(|err| format!("enroll request failed: {}", error_chain(&err)))?;

@@ -16,6 +16,23 @@ pub const DEFAULT_PORT_PLAIN: u16 = 6667;
 /// Default port for TLS (`ircs://`) entries.
 pub const DEFAULT_PORT_TLS: u16 = 6697;
 
+/// Address-family preference for a server entry (wraith `net.v6`
+/// parity): `Any` follows resolver order; the others filter the
+/// resolved addresses and refuse the entry when none match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    Any,
+    V4,
+    V6,
+}
+
+impl Default for Family {
+    fn default() -> Self {
+        Family::Any
+    }
+}
+
 /// A single parsed server pool entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEntry {
@@ -23,6 +40,9 @@ pub struct ServerEntry {
     pub port: u16,
     pub tls: bool,
     pub password: Option<String>,
+    /// Forced address family (scheme `irc6://`/`ircs6://`/`irc4://`,
+    /// or the bot-level `ipv6` flag).
+    pub family: Family,
 }
 
 /// Errors produced while parsing a single server entry.
@@ -67,9 +87,22 @@ pub fn parse_server_entry(input: &str) -> Result<ServerEntry, ServerEntryError> 
         return Err(ServerEntryError::Whitespace);
     }
 
-    let (tls, body) = match raw.strip_prefix("ircs://") {
-        Some(rest) => (true, rest),
-        None => (false, raw.strip_prefix("irc://").unwrap_or(raw)),
+    let (tls, family, body) = if let Some(rest) = raw.strip_prefix("ircs6://") {
+        (true, Family::V6, rest)
+    } else if let Some(rest) = raw.strip_prefix("irc6://") {
+        (false, Family::V6, rest)
+    } else if let Some(rest) = raw.strip_prefix("irc4://") {
+        (false, Family::V4, rest)
+    } else if let Some(rest) = raw.strip_prefix("ircs4://") {
+        (true, Family::V4, rest)
+    } else if let Some(rest) = raw.strip_prefix("ircs://") {
+        (true, Family::Any, rest)
+    } else {
+        (
+            false,
+            Family::Any,
+            raw.strip_prefix("irc://").unwrap_or(raw),
+        )
     };
 
     // Split into host and `port[:password]` remainder.
@@ -99,7 +132,7 @@ pub fn parse_server_entry(input: &str) -> Result<ServerEntry, ServerEntryError> 
             if password.is_empty() {
                 return Err(ServerEntryError::EmptyPassword);
             }
-            return finish(host, remainder, Some(password.to_string()), tls);
+            return finish(host, remainder, Some(password.to_string()), tls, family);
         }
         (host, remainder)
     };
@@ -108,7 +141,7 @@ pub fn parse_server_entry(input: &str) -> Result<ServerEntry, ServerEntryError> 
         return Err(ServerEntryError::Empty);
     }
 
-    finish(host, remainder, None, tls)
+    finish(host, remainder, None, tls, family)
 }
 
 fn finish(
@@ -116,6 +149,7 @@ fn finish(
     port_str: &str,
     password: Option<String>,
     tls: bool,
+    family: Family,
 ) -> Result<ServerEntry, ServerEntryError> {
     if host.is_empty() {
         return Err(ServerEntryError::Empty);
@@ -143,6 +177,7 @@ fn finish(
         port,
         tls,
         password,
+        family,
     })
 }
 
@@ -159,8 +194,13 @@ impl Serialize for ServerEntry {
 
 impl fmt::Display for ServerEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.tls {
-            write!(f, "ircs://")?;
+        match (self.tls, self.family) {
+            (true, Family::V6) => write!(f, "ircs6://")?,
+            (false, Family::V6) => write!(f, "irc6://")?,
+            (false, Family::V4) => write!(f, "irc4://")?,
+            (true, Family::V4) => write!(f, "ircs4://")?,
+            (true, Family::Any) => write!(f, "ircs://")?,
+            (false, Family::Any) => {}
         }
         if self.host.contains(':') {
             write!(f, "[{}]", self.host)?;
@@ -180,6 +220,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn family_schemes_parse_and_roundtrip() {
+        let v6 = parse_server_entry("irc6://irc.efnet.org").unwrap();
+        assert_eq!(v6.family, Family::V6);
+        assert!(!v6.tls);
+        let v6s = parse_server_entry("ircs6://irc.efnet.org:7000:pw").unwrap();
+        assert_eq!(v6s.family, Family::V6);
+        assert!(v6s.tls);
+        assert_eq!(v6s.port, 7000);
+        let v4 = parse_server_entry("irc4://irc.efnet.org").unwrap();
+        assert_eq!(v4.family, Family::V4);
+        let v4s = parse_server_entry("ircs4://irc.efnet.org").unwrap();
+        assert_eq!(v4s.family, Family::V4);
+        assert!(v4s.tls);
+        // Display round-trips the scheme.
+        for entry in [v6, v6s, v4, v4s] {
+            let rendered = entry.to_string();
+            let reparsed = parse_server_entry(&rendered).unwrap();
+            assert_eq!(reparsed, entry, "{rendered}");
+        }
+    }
+
+    #[test]
     fn plain_hostname_default_port() {
         let e = parse_server_entry("efnet.port80.se").unwrap();
         assert_eq!(
@@ -189,6 +251,7 @@ mod tests {
                 port: 6667,
                 tls: false,
                 password: None,
+                family: Family::Any,
             }
         );
     }

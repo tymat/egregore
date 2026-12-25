@@ -11,7 +11,7 @@ pub mod server_entry;
 pub use hub::HubConfig;
 pub use leaf::{BotEntry, HubRef, LeafConfig};
 pub use loader::{load, Role};
-pub use server_entry::{parse_server_entry, ServerEntry, ServerEntryError};
+pub use server_entry::{parse_server_entry, Family, ServerEntry, ServerEntryError};
 
 use serde::{Deserialize, Deserializer};
 

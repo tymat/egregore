@@ -20,6 +20,7 @@ fn entry(port: u16) -> ServerEntry {
         port,
         tls: false,
         password: None,
+        family: egregore_core::config::Family::Any,
     }
 }
 

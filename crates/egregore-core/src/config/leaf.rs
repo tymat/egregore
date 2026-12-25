@@ -47,6 +47,12 @@ pub struct BotEntry {
     /// Per-bot override of the shared server pool.
     #[serde(default, deserialize_with = "de_servers_opt")]
     pub servers: Option<Vec<ServerEntry>>,
+    /// Force the address family for this bot's servers (wraith
+    /// `net.v6` parity): true = IPv6 only, false = IPv4 only,
+    /// absent = resolver order. Entries with an explicit family
+    /// scheme (`irc6://` etc.) keep theirs.
+    #[serde(default)]
+    pub ipv6: Option<bool>,
 }
 
 /// The leaf configuration document.

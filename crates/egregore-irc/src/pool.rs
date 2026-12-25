@@ -171,6 +171,7 @@ mod tests {
             port,
             tls: false,
             password: None,
+            family: egregore_core::config::Family::Any,
         }
     }
 

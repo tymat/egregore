@@ -1772,6 +1772,12 @@ pub async fn debug_traffic(State(state): State<SharedWeb>, headers: HeaderMap) -
 pub struct EnrollRequest {
     handle: String,
     nicks: Vec<String>,
+    /// Vhost stamped into every generated bot entry (wraith
+    /// convention: leading `+` = IPv6).
+    vhost: Option<String>,
+    /// Per-nick overrides (win over `vhost`).
+    #[serde(default)]
+    vhost_by_nick: std::collections::BTreeMap<String, String>,
 }
 
 pub async fn enroll_wizard(
@@ -1853,7 +1859,16 @@ pub async fn enroll_wizard(
         }],
         "servers": [],
         "bots": request.nicks.iter()
-            .map(|nick| serde_json::json!({"nick": nick}))
+            .map(|nick| {
+                let vhost = request
+                    .vhost_by_nick
+                    .get(nick)
+                    .or(request.vhost.as_ref());
+                match vhost {
+                    Some(vhost) => serde_json::json!({"nick": nick, "host": vhost}),
+                    None => serde_json::json!({"nick": nick}),
+                }
+            })
             .collect::<Vec<_>>(),
     });
     Json(serde_json::json!({

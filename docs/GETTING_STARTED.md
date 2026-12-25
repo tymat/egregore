@@ -275,6 +275,10 @@ Server entries are `[ircs://]host[:port[:password]]`:
 - The optional password is sent as `PASS` **before** NICK/USER —
   wraith parity. On services networks that password **is NickServ
   auth**: `ircs://irc.libera.chat:6697:your-nickserv-password`.
+- IPv6 literals must be bracketed: `"[2001:db8::42]:6667"`.
+- Dual-stack hostnames (`irc.efnet.org` resolves both families) follow
+  resolver order — force one with the family schemes `irc6://`,
+  `ircs6://`, `irc4://`, `ircs4://`, e.g. `irc6://irc.efnet.org`.
 
 Per-bot **vhosts** are the wraith convention: `"host"` in a bot
 entry, where a leading `+` selects IPv6 — `"host": "shell.v4.example.org"`
@@ -287,6 +291,24 @@ no same-family server address is a clear connect-time error.
   { "nick": "Athena", "host": "+2001:db8::10" },
   { "nick": "Apollo", "host": "198.51.100.7" }
 ]
+```
+
+A whole bot on v6 without binding a specific address is wraith
+`net.v6` parity: `"ipv6": true` on the bot entry forces IPv6 for its
+entire server pool (`false` forces IPv4; absent = resolver order):
+
+```json
+{ "nick": "Athena", "ipv6": true }
+```
+
+Generators stamp vhosts in one shot — `--vhost +2001:db8::10` for
+every bot, or `--vhost Athena=+2001:db8::10` per nick (repeatable) —
+on both the `--via` and direct paths:
+
+```sh
+egregore gen-leaf-config --nick Athena --nick Apollo --handle shell1 \
+  --vhost +2001:db8::10 --vhost Apollo=198.51.100.7 \
+  --via https://hub.example.org:8443 --keydir /etc/egregore
 ```
 
 Bots hold their nick with MONITOR/ISON regain and BX-style rotation.

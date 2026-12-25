@@ -611,7 +611,12 @@ async fn enrollment_wizard_roundtrip() {
             Some(&master),
             "POST",
             "/api/v1/enroll",
-            Some(serde_json::json!({"handle": "leaf1", "nicks": ["leafbot"]})),
+            Some(serde_json::json!({
+                "handle": "leaf1",
+                "nicks": ["leafbot", "secondbot"],
+                "vhost": "+2001:db8::99",
+                "vhost_by_nick": {"secondbot": "198.51.100.7"},
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{json:?}");
@@ -639,6 +644,18 @@ async fn enrollment_wizard_roundtrip() {
     assert!(!hub.hostkey.is_empty());
     let privkey = cfg.privkey.as_deref().expect("inline privkey");
     assert!(privkey.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+
+    // Vhost stamping: the blanket v6 vhost, and the per-nick override.
+    let by_nick = |n: &str| {
+        cfg.bots
+            .iter()
+            .find(|b| b.nick == n)
+            .unwrap_or_else(|| panic!("missing bot {n}"))
+            .host
+            .clone()
+    };
+    assert_eq!(by_nick("leafbot").as_deref(), Some("+2001:db8::99"));
+    assert_eq!(by_nick("secondbot").as_deref(), Some("198.51.100.7"));
 }
 
 /// The audit log records refusals and mutations (a/n gated viewing).

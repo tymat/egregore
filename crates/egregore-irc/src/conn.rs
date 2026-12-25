@@ -33,56 +33,46 @@ pub enum ConnectError {
     Tls(String, std::io::Error),
     #[error("vhost {0} has no same-family address for {1}")]
     VhostFamily(String, String),
+    #[error("no {0} address for `{1}` (entry family is forced)")]
+    NoFamilyAddress(&'static str, String),
 }
 
 /// Dial one server entry: TCP connect within [`CONNECT_TIMEOUT`],
 /// then a TLS handshake when the entry is `ircs://`. With `vhost`
 /// set (the bot's `host` setting — wraith convention: a leading `+`
 /// marks IPv6), the socket binds that local address before
-/// connecting; the server address is filtered to the same family.
+/// connecting and the server address filters to the same family. A
+/// forced entry family (`irc6://`/`irc4://` schemes, or the bot's
+/// `ipv6` flag) filters without binding.
 pub async fn connect(
     entry: &ServerEntry,
     vhost: Option<std::net::IpAddr>,
 ) -> Result<IrcStream, ConnectError> {
     let target = format!("{}:{}", entry.host, entry.port);
-    let socket = match vhost {
-        None => match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
-            Ok(Ok(socket)) => socket,
-            Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
-            Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
-        },
-        Some(local) => {
-            let lookup_target = target.clone();
-            let remote = match tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                tokio::net::lookup_host(lookup_target.as_str()),
-            )
-            .await
-            {
-                Ok(Ok(addrs)) => addrs,
-                Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
-                Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
-            };
-            let remote = remote
-                .into_iter()
-                .find(|addr| addr.is_ipv4() == local.is_ipv4());
-            let Some(remote) = remote else {
-                return Err(ConnectError::VhostFamily(local.to_string(), target));
-            };
-            let mut sock = if local.is_ipv4() {
-                tokio::net::TcpSocket::new_v4()
-            } else {
-                tokio::net::TcpSocket::new_v6()
-            }
-            .map_err(|err| ConnectError::Io(target.clone(), err))?;
+    let needs_resolution = vhost.is_some() || entry.family != egregore_core::config::Family::Any;
+    let socket = if needs_resolution {
+        let remote = resolve_remote(&target, vhost, entry.family).await?;
+        let mut sock = if remote.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .map_err(|err| ConnectError::Io(target.clone(), err))?;
+        if let Some(local) = vhost {
             if let Err(err) = sock.bind(std::net::SocketAddr::new(local, 0)) {
                 return Err(ConnectError::Io(target, err));
             }
-            match tokio::time::timeout(CONNECT_TIMEOUT, sock.connect(remote)).await {
-                Ok(Ok(socket)) => socket,
-                Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
-                Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
-            }
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, sock.connect(remote)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
+            Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
+        }
+    } else {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
+            Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
         }
     };
     if let Err(err) = socket.set_nodelay(true) {
@@ -93,6 +83,40 @@ pub async fn connect(
     }
     let stream = tls_handshake(socket, &entry.host, &target).await?;
     Ok(Box::new(stream))
+}
+
+/// Resolve `target` and select the remote address per the local
+/// constraints: a vhost pins the family; an explicit entry family
+/// filters; otherwise the resolver's first address wins.
+async fn resolve_remote(
+    target: &str,
+    vhost: Option<std::net::IpAddr>,
+    family: egregore_core::config::Family,
+) -> Result<std::net::SocketAddr, ConnectError> {
+    let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(target)).await {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(err)) => return Err(ConnectError::Io(target.to_string(), err)),
+        Err(_) => return Err(ConnectError::Timeout(target.to_string(), CONNECT_TIMEOUT)),
+    };
+    if let Some(local) = vhost {
+        return addrs
+            .into_iter()
+            .find(|addr| addr.is_ipv4() == local.is_ipv4())
+            .ok_or_else(|| ConnectError::VhostFamily(local.to_string(), target.to_string()));
+    }
+    match family {
+        egregore_core::config::Family::Any => addrs.into_iter().next().ok_or_else(|| {
+            ConnectError::Io(target.to_string(), std::io::Error::other("no address"))
+        }),
+        egregore_core::config::Family::V4 => addrs
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv4)
+            .ok_or_else(|| ConnectError::NoFamilyAddress("IPv4", target.to_string())),
+        egregore_core::config::Family::V6 => addrs
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv6)
+            .ok_or_else(|| ConnectError::NoFamilyAddress("IPv6", target.to_string())),
+    }
 }
 
 /// TLS handshake with WebPKI roots and SNI from the entry host.
@@ -137,6 +161,7 @@ mod tests {
             port,
             tls: false,
             password: None,
+            family: egregore_core::config::Family::Any,
         }
     }
 
@@ -150,6 +175,24 @@ mod tests {
             .unwrap();
         drop(stream);
         let (_side, _peer) = listener.accept().await.unwrap();
+    }
+
+    async fn forced_v6_family_filters_and_errors_clearly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut v6_entry = entry(port);
+        v6_entry.family = egregore_core::config::Family::V6;
+        // The v4-only loopback listener has no AAAA: the forced-v6
+        // entry refuses with the dedicated error (no bind needed).
+        let err = match connect(&v6_entry, None).await {
+            Ok(_) => panic!("forced v6 must not use a v4-only address"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ConnectError::NoFamilyAddress("IPv6", _)),
+            "{err:?}"
+        );
+        drop(listener);
     }
 
     #[tokio::test]
