@@ -35,7 +35,7 @@ async fn next_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut LineReader<R>) 
 #[tokio::test]
 async fn connect_register_negotiate() {
     let ircd = MockIrcd::start().await;
-    let stream = connect(&entry(ircd.port)).await.expect("connect");
+    let stream = connect(&entry(ircd.port), None).await.expect("connect");
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = LineReader::new(read_half);
 
@@ -115,7 +115,7 @@ async fn casemapping_switches_from_005() {
         ..Default::default()
     })
     .await;
-    let stream = connect(&entry(ircd.port)).await.unwrap();
+    let stream = connect(&entry(ircd.port), None).await.unwrap();
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = LineReader::new(read_half);
     write_half
@@ -144,7 +144,7 @@ async fn casemapping_switches_from_005() {
 #[tokio::test]
 async fn hostile_lines_do_not_break_framing() {
     let ircd = MockIrcd::start().await;
-    let stream = connect(&entry(ircd.port)).await.unwrap();
+    let stream = connect(&entry(ircd.port), None).await.unwrap();
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = LineReader::new(read_half);
     write_half

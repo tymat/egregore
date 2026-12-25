@@ -276,6 +276,19 @@ Server entries are `[ircs://]host[:port[:password]]`:
   wraith parity. On services networks that password **is NickServ
   auth**: `ircs://irc.libera.chat:6697:your-nickserv-password`.
 
+Per-bot **vhosts** are the wraith convention: `"host"` in a bot
+entry, where a leading `+` selects IPv6 — `"host": "shell.v4.example.org"`
+binds IPv4, `"host": "+shell.v6.example.org"` binds IPv6. IP literals
+or resolvable names both work (resolved once at startup); a vhost with
+no same-family server address is a clear connect-time error.
+
+```json
+"bots": [
+  { "nick": "Athena", "host": "+2001:db8::10" },
+  { "nick": "Apollo", "host": "198.51.100.7" }
+]
+```
+
 Bots hold their nick with MONITOR/ISON regain and BX-style rotation.
 There is no SASL (wraith has none either) — SASL-mandatory networks
 are not supported yet.

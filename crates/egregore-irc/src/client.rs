@@ -102,6 +102,10 @@ pub struct ClientConfig {
     /// line read from or written to the IRC server (payload bytes,
     /// excluding the CRLF on tx). None disables accounting.
     pub byte_hook: Option<std::sync::Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    /// Local address bound for outbound IRC (the bot's `host`
+    /// setting — wraith vhost; a leading `+` in the config marks
+    /// IPv6). None binds whatever the OS picks.
+    pub vhost: Option<std::net::IpAddr>,
 }
 
 impl std::fmt::Debug for ClientConfig {
@@ -119,6 +123,7 @@ impl std::fmt::Debug for ClientConfig {
             .field("stoned_timeout", &self.stoned_timeout)
             .field("reconnect_wait", &self.reconnect_wait)
             .field("byte_hook", &self.byte_hook.is_some())
+            .field("vhost", &self.vhost)
             .finish()
     }
 }
@@ -138,6 +143,7 @@ impl ClientConfig {
             stoned_timeout: STONED_TIMEOUT,
             reconnect_wait: crate::pool::DEFAULT_CYCLE_WAIT,
             byte_hook: None,
+            vhost: None,
         }
     }
 }
@@ -358,7 +364,7 @@ async fn run(
         events
             .deliver(Event::Rotating(format!("{}:{}", entry.host, entry.port)))
             .await;
-        let stream = match conn::connect(&entry).await {
+        let stream = match conn::connect(&entry, config.vhost).await {
             Ok(stream) => stream,
             Err(err) => {
                 pool.mark_failure();

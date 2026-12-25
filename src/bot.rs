@@ -144,6 +144,18 @@ pub async fn run_leaf_bot(cfg: LeafConfig, nick: &str) -> Result<(), Box<dyn Err
     if let Some(ircname) = bot.ircname.clone() {
         irc_config.realname = ircname;
     }
+    if let Some(spec) = bot.host.clone() {
+        match resolve_vhost(&spec).await {
+            Some(ip) => {
+                eprintln!("egregore: irc `{nick}` vhost {ip} ({spec})");
+                irc_config.vhost = Some(ip);
+            }
+            None => eprintln!(
+                "egregore: irc `{nick}` WARNING: vhost `{spec}` does not \
+                 resolve to an IP — connecting from the default source address"
+            ),
+        }
+    }
     {
         let traffic = Arc::clone(&irc_traffic);
         irc_config.byte_hook = Some(Arc::new(move |bytes, is_tx| {
@@ -564,6 +576,21 @@ fn map_engine_dest(dest: &str) -> egregore_irc::scheduler::Dest {
 // ---------------------------------------------------------------------
 // Coordination bridge (leaf side)
 // ---------------------------------------------------------------------
+
+/// Resolve a bot vhost spec to one local IP (wraith convention: a
+/// leading `+` marks IPv6; brackets tolerated). IP literals parse
+/// directly; hostnames resolve once here at startup.
+async fn resolve_vhost(spec: &str) -> Option<std::net::IpAddr> {
+    let trimmed = spec
+        .trim_start_matches('+')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    let resolved = tokio::net::lookup_host((trimmed, 0)).await.ok()?;
+    resolved.into_iter().next().map(|addr| addr.ip())
+}
 
 /// Leaf-side observability cell: hub clock offset + counters that
 /// ride the lo metric snapshots.

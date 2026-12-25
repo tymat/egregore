@@ -31,16 +31,59 @@ pub enum ConnectError {
     BadServerName(String),
     #[error("TLS handshake with {0} failed: {1}")]
     Tls(String, std::io::Error),
+    #[error("vhost {0} has no same-family address for {1}")]
+    VhostFamily(String, String),
 }
 
 /// Dial one server entry: TCP connect within [`CONNECT_TIMEOUT`],
-/// then a TLS handshake when the entry is `ircs://`.
-pub async fn connect(entry: &ServerEntry) -> Result<IrcStream, ConnectError> {
+/// then a TLS handshake when the entry is `ircs://`. With `vhost`
+/// set (the bot's `host` setting — wraith convention: a leading `+`
+/// marks IPv6), the socket binds that local address before
+/// connecting; the server address is filtered to the same family.
+pub async fn connect(
+    entry: &ServerEntry,
+    vhost: Option<std::net::IpAddr>,
+) -> Result<IrcStream, ConnectError> {
     let target = format!("{}:{}", entry.host, entry.port);
-    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
-        Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
+    let socket = match vhost {
+        None => match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
+            Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
+        },
+        Some(local) => {
+            let lookup_target = target.clone();
+            let remote = match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                tokio::net::lookup_host(lookup_target.as_str()),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
+                Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
+            };
+            let remote = remote
+                .into_iter()
+                .find(|addr| addr.is_ipv4() == local.is_ipv4());
+            let Some(remote) = remote else {
+                return Err(ConnectError::VhostFamily(local.to_string(), target));
+            };
+            let mut sock = if local.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .map_err(|err| ConnectError::Io(target.clone(), err))?;
+            if let Err(err) = sock.bind(std::net::SocketAddr::new(local, 0)) {
+                return Err(ConnectError::Io(target, err));
+            }
+            match tokio::time::timeout(CONNECT_TIMEOUT, sock.connect(remote)).await {
+                Ok(Ok(socket)) => socket,
+                Ok(Err(err)) => return Err(ConnectError::Io(target, err)),
+                Err(_) => return Err(ConnectError::Timeout(target, CONNECT_TIMEOUT)),
+            }
+        }
     };
     if let Err(err) = socket.set_nodelay(true) {
         return Err(ConnectError::Io(target, err));
@@ -98,6 +141,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vhost_binds_local_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Bind the loopback v4 vhost and connect: succeeds.
+        let stream = connect(&entry(port), Some("127.0.0.1".parse().unwrap()))
+            .await
+            .unwrap();
+        drop(stream);
+        let (_side, _peer) = listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vhost_family_mismatch_is_a_clear_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // An IPv6 vhost against a v4-only server address: refused with
+        // the family error, not a generic io failure.
+        let err = match connect(&entry(port), Some("::1".parse().unwrap())).await {
+            Ok(_) => panic!("v6 vhost must not reach a v4-only server"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::VhostFamily(_, _)), "{err:?}");
+        drop(listener);
+    }
+
+    #[tokio::test]
     async fn connects_plain_and_carries_bytes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -107,7 +176,7 @@ mod tests {
             let n = socket.read(&mut buf).await.unwrap();
             socket.write_all(&buf[..n]).await.unwrap();
         });
-        let mut stream = connect(&entry(port)).await.unwrap();
+        let mut stream = connect(&entry(port), None).await.unwrap();
         stream.write_all(b"PING :x\r\n").await.unwrap();
         let mut buf = [0u8; 16];
         let n = stream.read(&mut buf).await.unwrap();
@@ -121,7 +190,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let err = match connect(&entry(port)).await {
+        let err = match connect(&entry(port), None).await {
             Err(err) => err,
             Ok(_) => panic!("connect to a closed port must fail"),
         };
