@@ -637,6 +637,18 @@ fn provision_bot_records(
 /// hub's web API — login with the admin credentials, call the
 /// enrollment wizard, write the key (0600) + config locally. Nothing
 /// touches the state on disk, so the hub never stops.
+/// Render an error with its full source chain (reqwest wraps the
+/// actual cause — DNS, refused, TLS verify — one level down).
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    out
+}
+
 async fn cmd_enroll_via_api(
     url: &str,
     nicks: &[String],
@@ -698,7 +710,7 @@ async fn cmd_enroll_via_api(
         }))
         .send()
         .await
-        .map_err(|err| format!("login request failed: {err}"))?;
+        .map_err(|err| format!("login request failed: {}", error_chain(&err)))?;
     if !login.status().is_success() {
         return Err(format!("login failed: HTTP {}", login.status()).into());
     }
@@ -708,7 +720,7 @@ async fn cmd_enroll_via_api(
         .json(&serde_json::json!({ "handle": handle, "nicks": nicks }))
         .send()
         .await
-        .map_err(|err| format!("enroll request failed: {err}"))?;
+        .map_err(|err| format!("enroll request failed: {}", error_chain(&err)))?;
     let status = enroll.status();
     let body: serde_json::Value = enroll
         .json()
