@@ -21,6 +21,7 @@
 pub mod actor;
 pub mod crypto;
 pub mod doc;
+pub mod hublock;
 pub mod persist;
 pub mod share;
 pub mod sync;

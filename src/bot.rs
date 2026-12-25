@@ -2071,6 +2071,16 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
     if let Err(err) = actor.save().await {
         eprintln!("egregore: initial state save failed: {err}");
     }
+    // State-ownership lock: while this process lives, direct-to-disk
+    // state tooling (gen-leaf-config --authorize, import-state)
+    // refuses to race us.
+    if let Err(err) = egregore_store::hublock::acquire(&cfg.state.path) {
+        eprintln!(
+            "egregore: WARNING: cannot write the hub lock (`{}{}`): {err}",
+            cfg.state.path.display(),
+            ".hublock"
+        );
+    }
 
     let (buildts, commit) = version_stamp();
     let mut tandem = egregore_botnet::hub::run_hub(
@@ -2159,12 +2169,14 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let sweeper_state = Arc::clone(&web_state);
+    let lock_state_path = cfg.state.path.clone();
     let sweeper = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
+            egregore_store::hublock::refresh(&lock_state_path);
             let mut sessions = sweeper_state.sessions.lock().await;
             let reaped = sessions.sweep(std::time::Instant::now());
             let mut irc = sweeper_state.irc_auth.lock().await;
@@ -2529,6 +2541,9 @@ pub async fn run_hub(cfg: HubConfig) -> Result<(), Box<dyn Error>> {
             }
         }
         Err(_) => eprintln!("egregore: state actor still shared at shutdown"),
+    }
+    if let Err(err) = egregore_store::hublock::release(&cfg.state.path) {
+        eprintln!("egregore: hub lock release failed: {err}");
     }
     Ok(())
 }

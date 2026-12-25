@@ -116,12 +116,33 @@ out — nothing is lost, just re-login.
 
 ## 4. Add bots and channels
 
-Each IRC bot runs as its own supervised process on a **leaf**. The
-fastest path is the CLI (run on the hub, **while the hub is
-stopped** — a running hub holds state in memory and would clobber
-disk-side provisioning):
+Each IRC bot runs as its own supervised process on a **leaf**.
 
-**Native:**
+**The recommended path — `--via`, against the running hub** (the hub
+never stops). The command logs into the hub's web API and drives the
+enrollment wizard: keypair generated, `authorized_keys` appended
+(hot-reloaded — no restart), bot records provisioned through the
+state actor (no race):
+
+```sh
+EGREGORE_ADMIN_EMAIL=you@example.org \
+EGREGORE_ADMIN_PASSWORD='<master password>' \
+egregore gen-leaf-config \
+  --nick Athena --handle shell1 \
+  --via https://hub.example.org:8443 \
+  --out egregore-leaf.json --keydir /etc/egregore
+```
+
+(Self-signed web certificate? add `--insecure-tls`; better, install a
+CA cert in the system roots. Password unset in the env → hidden
+prompt. The web console's enrollment wizard does the same from the
+browser.)
+
+**The direct path** (offline hosts, first-boot automation) writes the
+state file itself, so it must not race a running hub. The hub holds a
+lock (`<state>.hublock`) for exactly this: the direct command
+**refuses while the hub is live** with a pointer to `--via`. With the
+hub stopped it works as before:
 
 ```sh
 EGREGORE_MASTER_SECRET=<same secret as the hub> \
@@ -130,21 +151,8 @@ egregore -c /srv/egregore/hub.json gen-leaf-config \
   --out /srv/egregore-leaf.json --keydir /srv/egregore
 ```
 
-**With Docker** (same command wrapped):
-
-```sh
-docker run --rm -e EGREGORE_MASTER_SECRET \
-  -v /srv/egregore:/srv/egregore \
-  --entrypoint sh egregore:latest -c \
-  'egregore -c /srv/egregore/hub.json gen-leaf-config \
-     --nick Athena --handle shell1 --authorize \
-     --out /srv/egregore-leaf.json --keydir /srv/egregore'
-```
-
-That generates the leaf keypair, appends the authorized_keys entry,
-and provisions the bot records (global op — required for linking).
-On a **running** hub, use the web console's enrollment wizard
-(`POST /api/v1/enroll`) instead — it does the same safely.
+`--force` overrides the refusal (the hub's next save will clobber the
+provisioning — you were warned). `import-state` obeys the same lock.
 
 Copy `egregore-leaf.json` + `shell1.ed25519` to the leaf host and add
 the IRC servers (the generator emits an empty list):
@@ -344,6 +352,7 @@ and lifts after a stable minute.
 | `cannot reach hub` from a fresh leaf | Check the `hostkey` pin and the SSH port; the hub prints the exact pin on startup. |
 | Provisioning "didn't stick" | You ran `gen-leaf-config --authorize` while the hub was running. Stop, re-run, start. |
 | `servers: []` in a fresh leaf config | Expected — the generator can't know your IRC network; fill it in. |
+| `refused: the hub (pid N) is running and owns the state` | Working as intended — use `--via <hub-url>` instead of stopping the hub. |
 | Bot online but not opped | Empty channels grant op to the creator; on taken-over channels the get-in machinery needs a second fleet bot with op. |
 | Web login fails after hub restart | Sessions are in-memory by design — log in again. |
 

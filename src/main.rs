@@ -89,6 +89,20 @@ enum Command {
         /// Also append the public key to the hub's authorized_keys.
         #[arg(long)]
         authorize: bool,
+        /// Enroll through the hub's web API instead of touching the
+        /// state on disk: no hub stop needed. `<url>` is the hub's
+        /// web listener (e.g. https://hub.example.org:8443);
+        /// credentials come from EGREGORE_ADMIN_EMAIL +
+        /// EGREGORE_ADMIN_PASSWORD (or a hidden prompt).
+        #[arg(long, value_name = "URL")]
+        via: Option<String>,
+        /// Accept the hub's self-signed web certificate (with --via).
+        #[arg(long)]
+        insecure_tls: bool,
+        /// Override the running-hub state lock refusal (dangerous:
+        /// the hub will clobber this provisioning on its next save).
+        #[arg(long)]
+        force: bool,
     },
     /// Restore the retained previous binary (fleet updates §14).
     Rollback,
@@ -158,19 +172,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             out,
             keydir,
             authorize,
+            via,
+            insecure_tls: _,
+            force,
         }) => {
-            // gen-leaf-config requires a hub config via -c.
-            let config_path = cli.config.clone().ok_or_else(|| {
-                "gen-leaf-config runs on the hub: pass `-c <hub config>`".to_string()
-            })?;
-            return cmd_gen_leaf_config(
-                &config_path,
-                nicks,
-                handle.as_deref(),
-                out.as_deref(),
-                keydir,
-                *authorize,
-            );
+            // --via enrolls over the hub's web API (async; handled at
+            // the top of async_main); the direct path needs -c and
+            // either a stopped hub or a free state lock.
+            if via.is_none() {
+                let config_path = cli.config.clone().ok_or_else(|| {
+                    "gen-leaf-config runs on the hub: pass `-c <hub config>`, or use \
+                     `--via <hub-url>` to enroll against a running hub"
+                        .to_string()
+                })?;
+                return cmd_gen_leaf_config(
+                    &config_path,
+                    nicks,
+                    handle.as_deref(),
+                    out.as_deref(),
+                    keydir,
+                    *authorize,
+                    *force,
+                );
+            }
         }
         Some(Command::Rollback) => {
             return cmd_rollback();
@@ -200,6 +224,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // gen-leaf-config --via: enroll against a running hub over its
+    // web API (the resilient path — nothing races the state actor).
+    if let Some(Command::GenLeafConfig {
+        nicks,
+        handle,
+        out,
+        keydir,
+        via,
+        insecure_tls,
+        ..
+    }) = cli.command.as_ref()
+    {
+        if let Some(url) = via {
+            return cmd_enroll_via_api(
+                url,
+                nicks,
+                handle.as_deref(),
+                out.as_deref(),
+                keydir,
+                *insecure_tls,
+            )
+            .await;
+        }
+    }
     let config_path = cli
         .config
         .clone()
@@ -422,11 +470,30 @@ fn cmd_gen_leaf_config(
     out: Option<&std::path::Path>,
     keydir: &std::path::Path,
     authorize: bool,
+    force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let role = config::load(config_path)?;
     let Role::Hub(hub_cfg) = role else {
         return Err("gen-leaf-config requires a HUB config (`-c`)".into());
     };
+    // State-ownership guard: provisioning writes the state file
+    // directly; a running hub would clobber it on its next save.
+    if !force {
+        if let Some(owner) = egregore_store::hublock::blocking_owner(&hub_cfg.state.path) {
+            return Err(format!(
+                "refused: {owner}. Enroll against the running hub instead: \
+                 `gen-leaf-config --via https://<hub-web-url> …`, or the web \
+                 console's enrollment wizard. To edit the state directly, stop \
+                 the hub (or pass --force and accept the clobber risk)."
+            )
+            .into());
+        }
+    } else {
+        eprintln!(
+            "egregore: WARNING: --force while the hub may be running — its \
+             in-memory state will overwrite this provisioning on the next save"
+        );
+    }
 
     let handle = match handle {
         Some(handle) => handle.to_string(),
@@ -566,6 +633,155 @@ fn provision_bot_records(
     Ok(())
 }
 
+/// `gen-leaf-config --via <url>`: enroll a leaf through the running
+/// hub's web API — login with the admin credentials, call the
+/// enrollment wizard, write the key (0600) + config locally. Nothing
+/// touches the state on disk, so the hub never stops.
+async fn cmd_enroll_via_api(
+    url: &str,
+    nicks: &[String],
+    handle: Option<&str>,
+    out: Option<&std::path::Path>,
+    keydir: &std::path::Path,
+    insecure_tls: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = handle.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "leaf-{}",
+            short_hostname().unwrap_or_else(|| "unknown".into())
+        )
+    });
+
+    // Credentials: env first, hidden prompt fallback. The password
+    // never touches argv.
+    let email = match std::env::var("EGREGORE_ADMIN_EMAIL") {
+        Ok(email) if !email.is_empty() => email,
+        _ => {
+            use std::io::BufRead;
+            eprint!("egregore: admin e-mail: ");
+            let mut line = String::new();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map_err(|err| format!("cannot read stdin: {err}"))?;
+            line.trim().to_string()
+        }
+    };
+    let password = match std::env::var("EGREGORE_ADMIN_PASSWORD") {
+        Ok(password) if !password.is_empty() => zeroize::Zeroizing::new(password),
+        _ => {
+            eprint!("egregore: admin password (hidden input): ");
+            prompt_hidden_line()?
+        }
+    };
+
+    let mut builder = reqwest::Client::builder()
+        .cookie_store(true)
+        .timeout(std::time::Duration::from_secs(30));
+    if insecure_tls {
+        eprintln!(
+            "egregore: WARNING: accepting the hub's self-signed certificate \
+             (prefer a CA-signed cert or a private CA in the system roots)"
+        );
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    let client = builder
+        .build()
+        .map_err(|err| format!("cannot build the HTTP client: {err}"))?;
+    let base = url.trim_end_matches('/');
+
+    let login = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "email": email,
+            "password": password.as_str(),
+        }))
+        .send()
+        .await
+        .map_err(|err| format!("login request failed: {err}"))?;
+    if !login.status().is_success() {
+        return Err(format!("login failed: HTTP {}", login.status()).into());
+    }
+
+    let enroll = client
+        .post(format!("{base}/api/v1/enroll"))
+        .json(&serde_json::json!({ "handle": handle, "nicks": nicks }))
+        .send()
+        .await
+        .map_err(|err| format!("enroll request failed: {err}"))?;
+    let status = enroll.status();
+    let body: serde_json::Value = enroll
+        .json()
+        .await
+        .map_err(|err| format!("enroll response unreadable: {err}"))?;
+    if !status.is_success() || body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(format!(
+            "enrollment failed: HTTP {status}: {}",
+            body.get("error").cloned().unwrap_or(serde_json::json!("-"))
+        )
+        .into());
+    }
+
+    // The wizard returns the complete leaf config with the private
+    // key inline; split it into a 0600 key file + a privkey_path
+    // config, matching the direct-path output shape.
+    let mut leaf = body
+        .get("leaf_config")
+        .cloned()
+        .ok_or("enrollment response missing leaf_config")?;
+    let key_pem = leaf
+        .get("privkey")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if key_pem.is_empty() {
+        return Err("enrollment response missing the private key".into());
+    }
+    let key_path = keydir.join(format!("{handle}.ed25519"));
+    std::fs::create_dir_all(keydir)
+        .map_err(|err| format!("cannot create `{}`: {err}", keydir.display()))?;
+    std::fs::write(&key_path, key_pem.as_bytes())
+        .map_err(|err| format!("cannot write `{}`: {err}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    leaf.as_object_mut().map(|map| {
+        map.remove("privkey");
+        map.insert(
+            "privkey_path".to_string(),
+            serde_json::json!(key_path.display().to_string()),
+        );
+    });
+    let out_path = match out {
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(format!("{handle}.json")),
+    };
+    let rendered = serde_json::to_string_pretty(&leaf)
+        .map_err(|err| format!("cannot render config: {err}"))?;
+    std::fs::write(&out_path, rendered)
+        .map_err(|err| format!("cannot write `{}`: {err}", out_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    eprintln!(
+        "egregore: enrolled `{handle}` via {base} — authorized_keys appended \
+         (hot-reloaded) and bot records provisioned through the running hub"
+    );
+    println!(
+        "egregore: wrote leaf config `{}` (key: {}, hostkey populated, \
+         {} bot(s)); add `servers` entries before running it",
+        out_path.display(),
+        key_path.display(),
+        nicks.len()
+    );
+    Ok(())
+}
+
 fn short_hostname() -> Option<String> {
     #[cfg(unix)]
     {
@@ -686,6 +902,15 @@ fn cmd_import_state(
     let Role::Hub(hub_cfg) = config::load(config_path)? else {
         return Err("import-state requires a HUB config (`-c`)".into());
     };
+    // Same single-writer rule: importing under a live hub loses the
+    // import to the hub's next save.
+    if let Some(owner) = egregore_store::hublock::blocking_owner(&hub_cfg.state.path) {
+        return Err(format!(
+            "refused: {owner}. Stop the hub before importing (its in-memory \
+             copy would overwrite the import on the next save)."
+        )
+        .into());
+    }
     let json = match input {
         Some(path) => std::fs::read_to_string(path)
             .map_err(|err| format!("cannot read `{}`: {err}", path.display()))?,
