@@ -1,7 +1,6 @@
-# IRC challenge-response auth — client helpers
+# IRC challenge-response auth - client helpers
 
-Egregore bots accept three commands over IRC (channel or query), the
-successor of wraith's `/msg bot auth` flow:
+Egregore bots accept three commands over IRC (channel or query), the successor of wraith's `/msg bot auth` flow:
 
 | Command | Meaning |
 |---|---|
@@ -10,13 +9,11 @@ successor of wraith's `/msg bot auth` flow:
 | `+auth <hmac>` | Answer the challenge with `HMAC-SHA256(ircsecret, challenge)` hex |
 | `unauth` | Drop the session |
 
-Sessions expire after 60 seconds idle. A bad `+auth` response gets
-your hostmask ignored for an hour (replay-proof).
+Sessions expire after 60 seconds idle. A bad `+auth` response gets your hostmask ignored for an hour (replay-proof).
 
 ## Setup (once, in the web UI)
 
-Set your account's IRC secret under profile → *IRC secret*
-(e.g. `openssl rand -hex 32`). The secret never leaves the hub.
+Set your account's IRC secret under profile -> *IRC secret* (e.g. `openssl rand -hex 32`). The secret never leaves the hub.
 
 ## irssi
 
@@ -92,5 +89,5 @@ weechat.hook_command('egauth', 'authenticate to an egregore bot', '<botnick> <pa
 response = hex( HMAC-SHA256( key = irc_secret, msg = challenge ) )
 ```
 
-`challenge` is the 50-character string the bot sends verbatim after
-`challenge `; the response is the lowercase hex digest.
+`challenge` is the 50-character string the bot sends verbatim after `challenge `; the response is the lowercase hex digest.
+
